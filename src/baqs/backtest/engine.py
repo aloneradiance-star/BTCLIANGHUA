@@ -7,7 +7,15 @@ closed. Signals become eligible only at the next 1m candle open.
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import (
+    ROUND_HALF_EVEN,
+    Context,
+    Decimal,
+    DivisionByZero,
+    InvalidOperation,
+    Overflow,
+    localcontext,
+)
 from typing import Literal
 
 from baqs.market_data.schema import FinalCandle
@@ -16,6 +24,17 @@ Side = Literal["LONG", "SHORT"]
 ZERO = Decimal(0)
 BPS = Decimal(10_000)
 ONE = Decimal(1)
+
+REPLAY_DECIMAL_CONTEXT = Context(
+    prec=28,
+    rounding=ROUND_HALF_EVEN,
+    Emin=-999_999,
+    Emax=999_999,
+    capitals=1,
+    clamp=0,
+    flags=[],
+    traps=[InvalidOperation, DivisionByZero, Overflow],
+)
 
 
 class BacktestUnavailable(ValueError):
@@ -382,6 +401,20 @@ class BacktestEngine:
         funding_coverage: FundingCoverage,
         costs: CostModel,
         config: BacktestConfig = BacktestConfig(),
+    ) -> BacktestResult:
+        with localcontext(REPLAY_DECIMAL_CONTEXT):
+            return self._run(
+                execution_bars, signals, funding_events, funding_coverage, costs, config
+            )
+
+    def _run(
+        self,
+        execution_bars: Sequence[FinalCandle],
+        signals: Sequence[EntrySignal],
+        funding_events: Sequence[FundingEvent],
+        funding_coverage: FundingCoverage,
+        costs: CostModel,
+        config: BacktestConfig,
     ) -> BacktestResult:
         symbol, signal_by_time, funding_by_time = _validate_inputs(
             execution_bars, signals, funding_events, funding_coverage
