@@ -1,15 +1,20 @@
 """Integration test against PostgreSQL NUMERIC; never a trading-account test."""
 
+import asyncio
 import os
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from time import time_ns
 
 import pytest
 from sqlalchemy import create_engine, delete, insert, select
 
+from baqs.market_data.funding import FundingStore
+from baqs.market_data.funding_history import PublicFundingBackfill
 from baqs.market_data.repository import MarketStreamStore
-from baqs.models import Candle, FundingRate, MarketStreamState
+from baqs.market_data.schema import FundingGap, FundingRateRecord
+from baqs.models import Candle, FundingCoverageRecord, FundingRate, MarketStreamState
 
 
 @pytest.mark.skipif(
@@ -83,6 +88,74 @@ def test_postgresql_numeric_precision_and_utc() -> None:
                 )
             )
     finally:
+        engine.dispose()
+
+
+@pytest.mark.skipif(
+    not os.environ.get("BAQS_TEST_POSTGRES_URL"),
+    reason="PostgreSQL integration URL not provided",
+)
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("funding_rate", "-0.0001234567894"),
+        ("mark_price", "95000.1234567890124"),
+    ],
+)
+def test_postgresql_rejects_lossy_funding_batch_and_allows_retry(field: str, value: str) -> None:
+    engine = create_engine(os.environ["BAQS_TEST_POSTGRES_URL"])
+    start = datetime(2026, 11, 18, tzinfo=UTC)
+    end = start + timedelta(minutes=3)
+    start_ms = int(start.timestamp()) * 1_000
+    end_ms = int(end.timestamp()) * 1_000
+    first = FundingRateRecord(
+        "ETHUSDT",
+        start_ms + 60_002,
+        Decimal("0.000123456789"),
+        Decimal("95000.123456789012"),
+        "Regular",
+    )
+    second = replace(first, funding_time_ms=start_ms + 120_003, rate_type="Special")
+    events = [first, replace(second, **{field: Decimal(value)})]
+    stored_events = (
+        FundingRate.symbol == first.symbol,
+        FundingRate.funding_time >= start,
+        FundingRate.funding_time < end,
+    )
+
+    class Reader:
+        async def server_time_ms(self) -> int:
+            return end_ms
+
+        async def fetch_funding_range(
+            self, symbol: str, start_ms: int, end_ms: int, **limits: int | float
+        ) -> list[FundingRateRecord]:
+            return events
+
+    try:
+        store = FundingStore(engine)
+        backfill = PublicFundingBackfill(Reader(), store)
+        with pytest.raises(FundingGap, match="could not store funding rate or mark price exactly"):
+            asyncio.run(backfill.run(first.symbol, start_ms, end_ms))
+        with engine.connect() as conn:
+            assert conn.execute(select(FundingRate.funding_time).where(*stored_events)).all() == []
+        assert store.coverage_readiness(first.symbol, start_ms, end_ms)["status"] == "NO_COVERAGE"
+
+        events[1] = second
+        report = asyncio.run(backfill.run(first.symbol, start_ms, end_ms))
+        assert report.created_events == 2
+        assert store.load_window(first.symbol, start_ms, end_ms).events == (first, second)
+        assert asyncio.run(backfill.run(first.symbol, start_ms, end_ms)).reused_events == 2
+    finally:
+        with engine.begin() as conn:
+            conn.execute(
+                delete(FundingCoverageRecord).where(
+                    FundingCoverageRecord.symbol == first.symbol,
+                    FundingCoverageRecord.start_time == start,
+                    FundingCoverageRecord.end_time == end,
+                )
+            )
+            conn.execute(delete(FundingRate).where(*stored_events))
         engine.dispose()
 
 

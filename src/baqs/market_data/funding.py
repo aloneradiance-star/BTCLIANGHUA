@@ -69,6 +69,7 @@ class FundingStore:
         if len(keys) != len(set(keys)):
             raise FundingConflict("Duplicate funding event key in one batch")
         outcomes: list[str] = []
+        inserted: list[tuple[FundingRate, FundingRateRecord]] = []
         with Session(self.engine) as session:
             for record in ordered:
                 existing = session.get(
@@ -80,16 +81,16 @@ class FundingStore:
                     ),
                 )
                 if existing is None:
-                    session.add(
-                        FundingRate(
-                            symbol=record.symbol,
-                            funding_time=_datetime(record.funding_time_ms),
-                            rate_type=record.rate_type,
-                            funding_rate=record.funding_rate,
-                            mark_price=record.mark_price,
-                            source=record.source,
-                        )
+                    row = FundingRate(
+                        symbol=record.symbol,
+                        funding_time=_datetime(record.funding_time_ms),
+                        rate_type=record.rate_type,
+                        funding_rate=record.funding_rate,
+                        mark_price=record.mark_price,
+                        source=record.source,
                     )
+                    session.add(row)
+                    inserted.append((row, record))
                     outcomes.append("CREATED")
                     continue
                 if (
@@ -101,6 +102,12 @@ class FundingStore:
                         "Funding event conflicts with immutable persisted source data"
                     )
                 outcomes.append("DUPLICATE")
+            session.flush()
+            for row, record in inserted:
+                # A NUMERIC column can round a value when it is written.
+                session.refresh(row, ["funding_rate", "mark_price"])
+                if row.funding_rate != record.funding_rate or row.mark_price != record.mark_price:
+                    raise FundingGap("Database could not store funding rate or mark price exactly")
             session.commit()
         return outcomes
 
