@@ -57,7 +57,6 @@ class GateState:
                 pending is not None
                 and (confirms < 1 or pending == current or pending == "HIGH_RISK")
             )
-            or (current == "HIGH_RISK" and pending is not None)
             or (current != "TRANSITION" and last_switch is None)
         ):
             raise ValueError("Invalid persisted gate fields")
