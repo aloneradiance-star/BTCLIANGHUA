@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from baqs.api import create_app
 from baqs.market_data.repository import MarketStreamStore
 from baqs.models import Candle, RegimeSnapshot
-from baqs.regime.rules import RegimeUnavailable
+from baqs.regime.rules import Candidate, RegimeUnavailable
 from baqs.regime.service import RegimeResearchService
 from baqs.settings import Settings
 
@@ -106,6 +106,52 @@ def test_end_to_end_range_switch_requires_three_5m_closes(full_history: Engine) 
     assert again["regime"] == "RANGE"
     with Session(full_history) as session:
         assert session.scalar(select(func.count()).select_from(RegimeSnapshot)) == 3
+
+
+def test_high_risk_recovery_survives_reloading_persisted_confirmations(
+    full_history: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    candidate = Mock(
+        side_effect=[
+            Candidate("HIGH_RISK", ("TEST_HIGH_RISK",), {}),
+            Candidate("RANGE", ("TEST_RANGE",), {}),
+            Candidate("RANGE", ("TEST_RANGE",), {}),
+            Candidate("RANGE", ("TEST_RANGE",), {}),
+        ]
+    )
+    monkeypatch.setattr("baqs.regime.service.classify_candidate", candidate)
+
+    outputs = []
+    for i in range(4):
+        close_ms = ANCHOR_MS + i * FIVE_MIN
+        if i == 3:
+            with full_history.begin() as connection:
+                connection.execute(
+                    insert(Candle),
+                    _bars("BTCUSDT", "5m", close_ms - FIVE_MIN, FIVE_MIN, 1)
+                    + _bars("BTCUSDT", "15m", ANCHOR_MS, FIFTEEN_MIN, 1),
+                )
+        service = RegimeResearchService(full_history)
+        observation = service.observe("BTCUSDT", close_ms=close_ms, clock_ms=close_ms + 1)
+        outputs.append(observation)
+        # Rereading a persisted observation must not advance its confirmations.
+        restored = RegimeResearchService(full_history).observe(
+            "BTCUSDT", close_ms=close_ms, clock_ms=close_ms + 2
+        )
+        assert restored == observation
+        if i >= 2:
+            assert service.latest("BTCUSDT", clock_ms=close_ms + 2) == observation
+
+    assert [row["regime"] for row in outputs] == ["HIGH_RISK", "HIGH_RISK", "HIGH_RISK", "RANGE"]
+    gate_states = [row["features"]["gate_state"] for row in outputs]
+    assert [state["confirmations"] for state in gate_states] == [0, 1, 2, 0]
+    assert [state["pending"] for state in gate_states] == [None, "RANGE", "RANGE", None]
+    assert "HIGH_RISK_IMMEDIATE" in outputs[0]["reasons"]
+    assert "COOLDOWN_ACTIVE" in outputs[1]["reasons"]
+    assert "STATE_SWITCH_CONFIRMED" in outputs[-1]["reasons"]
+    assert candidate.call_count == 4
+    with Session(full_history) as session:
+        assert session.scalar(select(func.count()).select_from(RegimeSnapshot)) == 4
 
 
 def test_older_replay_after_newer_snapshot_rejected(full_history: Engine) -> None:
