@@ -6,9 +6,9 @@ whose exclusive close boundary is <= the 15m signal boundary.
 
 from bisect import bisect_right
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, localcontext
 
-from baqs.backtest.engine import EntrySignal
+from baqs.backtest.engine import REPLAY_DECIMAL_CONTEXT, EntrySignal
 from baqs.indicators.engine import FeatureRow, compute_features
 from baqs.market_data.schema import INTERVAL_MS, FinalCandle
 
@@ -142,7 +142,8 @@ def evaluate_s01_signal(
         and config.long_rsi_min <= current.rsi14 <= config.long_rsi_max
     )
     if long_trend and long_pullback:
-        stop = min(current_bar.low, previous_bar.low) - current.atr14 * config.stop_atr_buffer
+        with localcontext(REPLAY_DECIMAL_CONTEXT):
+            stop = min(current_bar.low, previous_bar.low) - current.atr14 * config.stop_atr_buffer
         if ZERO < stop < current_bar.close:
             return EntrySignal(
                 current.symbol,
@@ -164,7 +165,8 @@ def evaluate_s01_signal(
         and config.short_rsi_min <= current.rsi14 <= config.short_rsi_max
     )
     if short_trend and short_pullback:
-        stop = max(current_bar.high, previous_bar.high) + current.atr14 * config.stop_atr_buffer
+        with localcontext(REPLAY_DECIMAL_CONTEXT):
+            stop = max(current_bar.high, previous_bar.high) + current.atr14 * config.stop_atr_buffer
         if stop > current_bar.close:
             return EntrySignal(
                 current.symbol,
