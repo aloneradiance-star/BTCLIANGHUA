@@ -66,7 +66,9 @@ The runner uses UTC wall clock; keep the host NTP-synchronized or it will fail c
 
 High-risk overrides all other states immediately. All other state changes
 require >=3 consecutive 5m confirmations, with 10m cooling after the last
-switch. Startup begins in no-trade TRANSITION until confirmed; a missed
+switch. This includes leaving HIGH_RISK. Recovery confirmations are saved
+while HIGH_RISK is held and restored on restart. Startup begins in no-trade
+TRANSITION until confirmed; a missed
 **processing** interval resets state and pending confirmations to
 TRANSITION. This differs from gaps in market data, which cause UNAVAILABLE.
 
