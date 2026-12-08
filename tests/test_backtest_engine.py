@@ -1,6 +1,6 @@
 """Deterministic accounting, event ordering and fail-closed backtest tests."""
 
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal, Inexact, Rounded, localcontext
 
 import pytest
 
@@ -69,6 +69,21 @@ def run(
         CostModel(Decimal("10"), Decimal("5")),
         BacktestConfig() if config is None else config,
     )
+
+
+@pytest.mark.parametrize("trap_inexact", [False, True])
+def test_replay_accounting_ignores_caller_decimal_context(trap_inexact: bool) -> None:
+    bars = [bar(0), bar(1, open_="85", high="86", low="84", close="85")]
+    time = bars[1].open_ms
+    events = [FundingEvent("BTCUSDT", time, Decimal(".000157321"), Decimal("99.13741"))]
+    expected = run(bars, [signal()], events=events, expected=(time,))
+    assert expected.trades[0].funding_cost > 0
+
+    with localcontext() as caller:
+        caller.prec, caller.rounding = 7, ROUND_DOWN
+        caller.traps[Inexact] = trap_inexact
+        caller.traps[Rounded] = trap_inexact
+        assert run(bars, [signal()], events=events, expected=(time,)) == expected
 
 
 def test_long_trade_uses_next_minute_open_and_all_explicit_costs() -> None:
