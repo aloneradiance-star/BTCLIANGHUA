@@ -54,6 +54,10 @@ parameters. The signal is not a calibrated probability or trade recommendation.
 
 ## Execution and accounting rules
 
+Replay accounting and S01 stop calculation use an explicit 28-digit Decimal
+context with round-half-even. The same inputs produce identical results across
+caller precision, rounding and trap settings.
+
 - One open position per symbol; no pyramiding and no leverage.
 - Position size is the lesser of risk-budget size (default 0.5% of current
   equity, inclusive of entry/exit taker fees and the side-specific adverse

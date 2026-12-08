@@ -1,7 +1,7 @@
 """S01 rule tests with independently constructed, aligned feature rows."""
 
 from dataclasses import replace
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal, Inexact, Rounded, localcontext
 
 import pytest
 
@@ -102,6 +102,31 @@ def test_s01_short_trend_pullback_rejection_signal() -> None:
     assert signal is not None
     assert signal.side == "SHORT"
     assert signal.stop_price == Decimal("98.50")
+
+
+@pytest.mark.parametrize("short", [False, True])
+def test_s01_stop_ignores_caller_decimal_context(short: bool) -> None:
+    if short:
+        previous_bar = candle("15m", BASE, open_="96", high="98", low="94", close="97")
+        current_bar = candle("15m", BASE + 900_000, open_="95", high="96", low="88", close="90")
+        prior = feature("15m", BASE, ema20="95", ema60="100", rsi="45")
+        current = feature(
+            "15m", BASE + 900_000, ema20="95", ema60="100", rsi="45", atr="2.123456789"
+        )
+        higher = feature("1h", 0, ema20="90", ema60="100")
+    else:
+        previous_bar = candle("15m", BASE, open_="105", high="107", low="103", close="104")
+        current_bar = candle("15m", BASE + 900_000, open_="105", high="112", low="104", close="110")
+        prior = feature("15m", BASE)
+        current = feature("15m", BASE + 900_000, atr="2.123456789")
+        higher = feature("1h", 0, ema20="120", ema60="110")
+    expected = evaluate_s01_signal(current_bar, previous_bar, current, prior, higher)
+    assert expected is not None
+
+    with localcontext() as caller:
+        caller.prec, caller.rounding = 7, ROUND_DOWN
+        caller.traps[Inexact] = caller.traps[Rounded] = True
+        assert evaluate_s01_signal(current_bar, previous_bar, current, prior, higher) == expected
 
 
 @pytest.mark.parametrize(
