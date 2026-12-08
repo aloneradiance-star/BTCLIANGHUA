@@ -88,6 +88,8 @@ The lower-level collectors remain available when separate operation is needed:
 - `funding_rates` has a composite key `(symbol, funding_time, rate_type)`
   so Regular and Special observations at the same funding timestamp are both
   retained. Funding rate and associated mark price use Decimal/Numeric storage.
+  Before committing a batch, the store reads back new rows. If the database
+  rounds a rate or mark price, the entire batch rolls back and can be retried.
 - `funding_coverage` stores the exact half-open window, expected event
   timestamps (duplicates intentionally retained for multiple rate types),
   event count, source, completion flag, and SHA-256 fingerprints of each
