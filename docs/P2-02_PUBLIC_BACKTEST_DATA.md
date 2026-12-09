@@ -100,6 +100,9 @@ The lower-level collectors remain available when separate operation is needed:
   backfill commits the events and manifest together. A rejected response rolls
   back all changes from that attempt. Reruns are idempotent. Conflicting values
   or missing/tampered rows produce UNAVAILABLE/GAP.
+- A complete manifest protects its exact half-open window. A wider or overlapping
+  backfill can reuse matching events and add events outside that window. A new
+  event inside a certified window aborts the batch and preserves the prior manifest.
 - `GET /api/v1/market/backtest-readiness` is read-only and reports both 1m
   candle continuity and exact funding-manifest readiness for BTC/ETH. It never
   enables execution.
