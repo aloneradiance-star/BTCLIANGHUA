@@ -83,9 +83,7 @@ class PublicFundingBackfill:
             for event in events
         ):
             raise FundingGap("Funding REST response escaped the requested symbol/window")
-        ordered = sorted(events, key=lambda event: (event.funding_time_ms, event.rate_type))
-        outcomes = self.store.upsert_many(ordered)
-        self.store.complete_window(symbol, start_ms, end_ms, ordered)
+        outcomes = self.store.persist_complete_window(symbol, start_ms, end_ms, events)
         readiness = self.store.coverage_readiness(symbol, start_ms, end_ms)
         if readiness["status"] != "READY":
             raise FundingGap(f"Funding coverage verification failed: {readiness}")
@@ -93,7 +91,7 @@ class PublicFundingBackfill:
             symbol=symbol,
             start_ms=start_ms,
             end_ms=end_ms,
-            fetched_events=len(ordered),
+            fetched_events=len(events),
             created_events=outcomes.count("CREATED"),
             reused_events=outcomes.count("DUPLICATE"),
             readiness="READY",
