@@ -64,51 +64,54 @@ class FundingStore:
 
     def upsert_many(self, records: Sequence[FundingRateRecord]) -> list[str]:
         """Idempotently persist a batch; same-time Regular/Special events remain distinct."""
+        with Session(self.engine) as session, session.begin():
+            return self._upsert_many(session, records)
+
+    @staticmethod
+    def _upsert_many(session: Session, records: Sequence[FundingRateRecord]) -> list[str]:
         ordered = sorted(records, key=lambda record: (record.funding_time_ms, record.rate_type))
         keys = [(record.symbol, record.funding_time_ms, record.rate_type) for record in ordered]
         if len(keys) != len(set(keys)):
             raise FundingConflict("Duplicate funding event key in one batch")
         outcomes: list[str] = []
         inserted: list[tuple[FundingRate, FundingRateRecord]] = []
-        with Session(self.engine) as session:
-            for record in ordered:
-                existing = session.get(
-                    FundingRate,
-                    (
-                        record.symbol,
-                        _datetime(record.funding_time_ms),
-                        record.rate_type,
-                    ),
+        for record in ordered:
+            existing = session.get(
+                FundingRate,
+                (
+                    record.symbol,
+                    _datetime(record.funding_time_ms),
+                    record.rate_type,
+                ),
+            )
+            if existing is None:
+                row = FundingRate(
+                    symbol=record.symbol,
+                    funding_time=_datetime(record.funding_time_ms),
+                    rate_type=record.rate_type,
+                    funding_rate=record.funding_rate,
+                    mark_price=record.mark_price,
+                    source=record.source,
                 )
-                if existing is None:
-                    row = FundingRate(
-                        symbol=record.symbol,
-                        funding_time=_datetime(record.funding_time_ms),
-                        rate_type=record.rate_type,
-                        funding_rate=record.funding_rate,
-                        mark_price=record.mark_price,
-                        source=record.source,
-                    )
-                    session.add(row)
-                    inserted.append((row, record))
-                    outcomes.append("CREATED")
-                    continue
-                if (
-                    existing.funding_rate != record.funding_rate
-                    or existing.mark_price != record.mark_price
-                    or existing.source != record.source
-                ):
-                    raise FundingConflict(
-                        "Funding event conflicts with immutable persisted source data"
-                    )
-                outcomes.append("DUPLICATE")
-            session.flush()
-            for row, record in inserted:
-                # A NUMERIC column can round a value when it is written.
-                session.refresh(row, ["funding_rate", "mark_price"])
-                if row.funding_rate != record.funding_rate or row.mark_price != record.mark_price:
-                    raise FundingGap("Database could not store funding rate or mark price exactly")
-            session.commit()
+                session.add(row)
+                inserted.append((row, record))
+                outcomes.append("CREATED")
+                continue
+            if (
+                existing.funding_rate != record.funding_rate
+                or existing.mark_price != record.mark_price
+                or existing.source != record.source
+            ):
+                raise FundingConflict(
+                    "Funding event conflicts with immutable persisted source data"
+                )
+            outcomes.append("DUPLICATE")
+        session.flush()
+        for row, record in inserted:
+            # A NUMERIC column can round a value when it is written.
+            session.refresh(row, ["funding_rate", "mark_price"])
+            if row.funding_rate != record.funding_rate or row.mark_price != record.mark_price:
+                raise FundingGap("Database could not store funding rate or mark price exactly")
         return outcomes
 
     def upsert(self, record: FundingRateRecord) -> str:
@@ -138,6 +141,30 @@ class FundingStore:
         records: Sequence[FundingRateRecord],
     ) -> str:
         """Certify a half-open window only after stored events match source fingerprints."""
+        with Session(self.engine) as session, session.begin():
+            return self._complete_window(session, symbol, start_ms, end_ms, records)
+
+    def persist_complete_window(
+        self,
+        symbol: str,
+        start_ms: int,
+        end_ms: int,
+        records: Sequence[FundingRateRecord],
+    ) -> list[str]:
+        """Persist a fetched batch and certify its exact window in one transaction."""
+        with Session(self.engine) as session, session.begin():
+            outcomes = self._upsert_many(session, records)
+            self._complete_window(session, symbol, start_ms, end_ms, records)
+            return outcomes
+
+    def _complete_window(
+        self,
+        session: Session,
+        symbol: str,
+        start_ms: int,
+        end_ms: int,
+        records: Sequence[FundingRateRecord],
+    ) -> str:
         if (
             symbol not in SYMBOLS
             or type(start_ms) is not int
@@ -162,50 +189,48 @@ class FundingStore:
         expected_times = [record.funding_time_ms for record in ordered]
         expected_fingerprints = [_fingerprint(record) for record in ordered]
         source = _window_source(ordered)
-        with Session(self.engine) as session:
-            rows = session.scalars(
-                select(FundingRate)
-                .where(
-                    FundingRate.symbol == symbol,
-                    FundingRate.funding_time >= start,
-                    FundingRate.funding_time < end,
-                )
-                .order_by(FundingRate.funding_time, FundingRate.rate_type)
-            ).all()
-            stored = [self._row_record(row) for row in rows]
-            stored_fingerprints = [_fingerprint(record) for record in stored]
-            if stored_fingerprints != expected_fingerprints:
-                raise FundingGap("Persisted funding events do not match complete source response")
+        rows = session.scalars(
+            select(FundingRate)
+            .where(
+                FundingRate.symbol == symbol,
+                FundingRate.funding_time >= start,
+                FundingRate.funding_time < end,
+            )
+            .order_by(FundingRate.funding_time, FundingRate.rate_type)
+        ).all()
+        stored = [self._row_record(row) for row in rows]
+        stored_fingerprints = [_fingerprint(record) for record in stored]
+        if stored_fingerprints != expected_fingerprints:
+            raise FundingGap("Persisted funding events do not match complete source response")
 
-            coverage = session.get(FundingCoverageRecord, (symbol, start, end))
-            if coverage is not None:
-                if coverage.complete:
-                    if (
-                        coverage.expected_timestamps_ms != expected_times
-                        or coverage.expected_event_fingerprints != expected_fingerprints
-                    ):
-                        raise FundingConflict("Existing complete funding manifest conflicts")
-                    return "DUPLICATE"
-                coverage.expected_timestamps_ms = expected_times
-                coverage.expected_event_fingerprints = expected_fingerprints
-                coverage.event_count = len(ordered)
-                coverage.complete = True
-                coverage.source = source
-            else:
-                session.add(
-                    FundingCoverageRecord(
-                        symbol=symbol,
-                        start_time=start,
-                        end_time=end,
-                        expected_timestamps_ms=expected_times,
-                        expected_event_fingerprints=expected_fingerprints,
-                        event_count=len(ordered),
-                        complete=True,
-                        source=source,
-                    )
+        coverage = session.get(FundingCoverageRecord, (symbol, start, end))
+        if coverage is not None:
+            if coverage.complete:
+                if (
+                    coverage.expected_timestamps_ms != expected_times
+                    or coverage.expected_event_fingerprints != expected_fingerprints
+                ):
+                    raise FundingConflict("Existing complete funding manifest conflicts")
+                return "DUPLICATE"
+            coverage.expected_timestamps_ms = expected_times
+            coverage.expected_event_fingerprints = expected_fingerprints
+            coverage.event_count = len(ordered)
+            coverage.complete = True
+            coverage.source = source
+        else:
+            session.add(
+                FundingCoverageRecord(
+                    symbol=symbol,
+                    start_time=start,
+                    end_time=end,
+                    expected_timestamps_ms=expected_times,
+                    expected_event_fingerprints=expected_fingerprints,
+                    event_count=len(ordered),
+                    complete=True,
+                    source=source,
                 )
-            session.commit()
-            return "CREATED"
+            )
+        return "CREATED"
 
     def coverage_readiness(
         self, symbol: str, start_ms: int, end_ms: int, *, require_minute_aligned: bool = False
