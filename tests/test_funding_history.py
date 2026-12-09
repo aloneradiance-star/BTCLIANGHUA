@@ -8,7 +8,7 @@ from decimal import Decimal, localcontext
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, update
+from sqlalchemy import Engine, select, update
 
 from baqs.api import create_app
 from baqs.market_data.funding import FundingStore
@@ -374,6 +374,47 @@ def test_funding_window_backfill_is_idempotent_and_certifies_complete_data(
         assert second.reused_events == 2
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("certified", [False, True])
+def test_rejected_funding_certification_rolls_back_new_events(
+    db_engine: Engine, certified: bool
+) -> None:
+    original, added = event(120_001), event(180_002, rate=".002")
+    store = FundingStore(db_engine)
+    store.upsert(original)
+    if certified:
+        store.complete_window(original.symbol, START, END, [original])
+    records = [original, added] if certified else [added]
+
+    class Reader:
+        async def server_time_ms(self) -> int:
+            return END
+
+        async def fetch_funding_range(
+            self, symbol: str, start_ms: int, end_ms: int, **limits: int | float
+        ) -> list[FundingRateRecord]:
+            return records
+
+    backfill = PublicFundingBackfill(Reader(), store)
+    failed_certification = FundingConflict if certified else FundingGap
+    with pytest.raises(failed_certification):
+        asyncio.run(backfill.run(original.symbol, START, END))
+
+    with db_engine.connect() as conn:
+        assert conn.execute(select(FundingRate.funding_rate)).scalars().all() == [
+            original.funding_rate
+        ]
+    if certified:
+        assert store.coverage_readiness(original.symbol, START, END)["status"] == "READY"
+        assert store.load_window(original.symbol, START, END).events == (original,)
+    else:
+        assert store.coverage_readiness(original.symbol, START, END)["status"] == "NO_COVERAGE"
+
+    records[:] = [original] if certified else [original, added]
+    result = asyncio.run(backfill.run(original.symbol, START, END))
+    assert result.readiness == "READY"
+    assert store.load_window(original.symbol, START, END).events == tuple(records)
 
 
 def test_funding_backfill_rejects_out_of_window_records(db_engine: Engine) -> None:
