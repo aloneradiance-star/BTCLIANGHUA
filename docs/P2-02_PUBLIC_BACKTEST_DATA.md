@@ -96,9 +96,10 @@ The lower-level collectors remain available when separate operation is needed:
   event count, source, completion flag, and SHA-256 fingerprints of each
   immutable source record.
 - A coverage manifest is written only after all funding pages are exhausted
-  and the persisted event fingerprints match the full REST response. Reruns
-  are idempotent. Conflicting values or missing/tampered rows produce
-  UNAVAILABLE/GAP, not zero funding.
+  and the persisted event fingerprints match the full REST response. The REST
+  backfill commits the events and manifest together. A rejected response rolls
+  back all changes from that attempt. Reruns are idempotent. Conflicting values
+  or missing/tampered rows produce UNAVAILABLE/GAP.
 - `GET /api/v1/market/backtest-readiness` is read-only and reports both 1m
   candle continuity and exact funding-manifest readiness for BTC/ETH. It never
   enables execution.
