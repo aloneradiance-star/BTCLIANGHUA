@@ -1,11 +1,12 @@
 """Immutable public funding storage and exact-window completeness manifests."""
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
@@ -53,9 +54,20 @@ class FundingStore:
     def __init__(self, engine: Engine) -> None:
         self.engine = engine
 
+    @contextmanager
+    def _write_session(self) -> Iterator[Session]:
+        with Session(self.engine) as session, session.begin():
+            # Serialize inserts and certification so neither can miss another writer's window.
+            if self.engine.dialect.name == "postgresql":
+                session.execute(text("LOCK TABLE funding_coverage IN SHARE ROW EXCLUSIVE MODE"))
+            elif self.engine.dialect.name == "sqlite":
+                # Claim SQLite's writer lock without changing any rows.
+                session.execute(text("UPDATE funding_coverage SET complete = complete WHERE 0"))
+            yield session
+
     def upsert_many(self, records: Sequence[FundingRateRecord]) -> list[str]:
         """Idempotently persist a batch; same-time Regular/Special events remain distinct."""
-        with Session(self.engine) as session, session.begin():
+        with self._write_session() as session:
             return self._upsert_many(session, records)
 
     @staticmethod
@@ -67,18 +79,31 @@ class FundingStore:
         outcomes: list[str] = []
         inserted: list[tuple[FundingRate, FundingRateRecord]] = []
         for record in ordered:
+            funding_time = _datetime(record.funding_time_ms)
             existing = session.get(
                 FundingRate,
                 (
                     record.symbol,
-                    _datetime(record.funding_time_ms),
+                    funding_time,
                     record.rate_type,
                 ),
             )
             if existing is None:
+                certified = session.scalar(
+                    select(FundingCoverageRecord.symbol)
+                    .where(
+                        FundingCoverageRecord.symbol == record.symbol,
+                        FundingCoverageRecord.complete.is_(True),
+                        FundingCoverageRecord.start_time <= funding_time,
+                        FundingCoverageRecord.end_time > funding_time,
+                    )
+                    .limit(1)
+                )
+                if certified is not None:
+                    raise FundingConflict("New event falls inside a certified funding window")
                 row = FundingRate(
                     symbol=record.symbol,
-                    funding_time=_datetime(record.funding_time_ms),
+                    funding_time=funding_time,
                     rate_type=record.rate_type,
                     funding_rate=record.funding_rate,
                     mark_price=record.mark_price,
@@ -132,7 +157,7 @@ class FundingStore:
         records: Sequence[FundingRateRecord],
     ) -> str:
         """Certify a half-open window only after stored events match source fingerprints."""
-        with Session(self.engine) as session, session.begin():
+        with self._write_session() as session:
             return self._complete_window(session, symbol, start_ms, end_ms, records)
 
     def persist_complete_window(
@@ -143,7 +168,7 @@ class FundingStore:
         records: Sequence[FundingRateRecord],
     ) -> list[str]:
         """Persist a fetched batch and certify its exact window in one transaction."""
-        with Session(self.engine) as session, session.begin():
+        with self._write_session() as session:
             outcomes = self._upsert_many(session, records)
             self._complete_window(session, symbol, start_ms, end_ms, records)
             return outcomes

@@ -447,6 +447,40 @@ def test_funding_backfill_rejects_out_of_window_records(db_engine: Engine) -> No
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("prior_has_event", [False, True])
+def test_wider_funding_backfill_protects_certified_overlap(
+    db_engine: Engine, prior_has_event: bool
+) -> None:
+    prior_start, prior_end = 120_000, END
+    prior = [event(180_002)] if prior_has_event else []
+    before, unexpected, boundary = event(119_999), event(prior_start), event(prior_end)
+    source = [before, unexpected, *prior, boundary]
+    store = FundingStore(db_engine)
+    store.persist_complete_window("BTCUSDT", prior_start, prior_end, prior)
+
+    class Reader:
+        async def server_time_ms(self) -> int:
+            return SERVER
+
+        async def fetch_funding_range(
+            self, symbol: str, start_ms: int, end_ms: int, **limits: int | float
+        ) -> list[FundingRateRecord]:
+            return source
+
+    backfill = PublicFundingBackfill(Reader(), store)
+    with pytest.raises(FundingConflict, match="inside a certified funding window"):
+        asyncio.run(backfill.run("BTCUSDT", START, SERVER))
+
+    assert store.load_window("BTCUSDT", prior_start, prior_end).events == tuple(prior)
+    assert store.coverage_readiness("BTCUSDT", START, SERVER)["status"] == "NO_COVERAGE"
+    source.remove(unexpected)
+    retry = asyncio.run(backfill.run("BTCUSDT", START, SERVER))
+    assert retry.created_events == 2
+    assert retry.reused_events == len(prior)
+    assert store.load_window("BTCUSDT", START, SERVER).events == tuple(source)
+    assert store.load_window("BTCUSDT", prior_start, prior_end).events == tuple(prior)
+
+
 def test_backtest_readiness_api_is_read_only_and_fails_closed(db_engine: Engine) -> None:
     app = create_app(
         settings=Settings(_env_file=None, database_url="sqlite:///:memory:"),
