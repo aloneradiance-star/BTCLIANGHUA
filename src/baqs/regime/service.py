@@ -7,7 +7,7 @@ UNAVAILABLE, never forcibly interpreted as a market-state prediction.
 
 from datetime import UTC, datetime
 
-from sqlalchemy import Engine, select
+from sqlalchemy import Connection, Engine, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -49,12 +49,9 @@ def _to_final_candle(item: Candle) -> FinalCandle:
 
 
 class RegimeResearchService:
-    """One active writer only. Database unique keys prevent duplicate snapshots.
+    """One active writer only; the classifier runner owns a database session lock."""
 
-    Multi-writer distributed locking is NOT implemented in Phase 1.
-    """
-
-    def __init__(self, engine: Engine) -> None:
+    def __init__(self, engine: Engine | Connection) -> None:
         self.engine = engine
         self.store = CandleStore(engine)
         self.market_stream = MarketStreamStore(engine)

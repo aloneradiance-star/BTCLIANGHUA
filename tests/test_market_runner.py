@@ -60,6 +60,7 @@ def test_closed_silent_and_invalid_websockets_back_off_and_reset_on_a_candle(
     monkeypatch.setattr(runner, "get_settings", lambda: settings)
     monkeypatch.setattr(runner, "configure_logging", lambda _level: None)
     monkeypatch.setattr(runner, "make_engine", lambda _settings: db_engine)
+    monkeypatch.setattr(runner, "worker_connection", lambda *_args: db_engine.connect())
     monkeypatch.setattr(runner, "PublicMarketDataService", Mock(return_value=service))
     monkeypatch.setattr(runner, "connect", connect)
     monkeypatch.setattr(runner, "STREAM_IDLE_TIMEOUT_SECONDS", 0.02)

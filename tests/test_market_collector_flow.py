@@ -109,6 +109,7 @@ def test_collector_recovers_all_feeds_after_websocket_closures(
         monkeypatch.setattr(runner, "get_settings", lambda: settings)
         monkeypatch.setattr(runner, "configure_logging", lambda _level: None)
         monkeypatch.setattr(runner, "make_engine", lambda _settings: db_engine)
+        monkeypatch.setattr(runner, "worker_connection", lambda *_args: db_engine.connect())
         monkeypatch.setenv("NO_PROXY", "127.0.0.1")
         monkeypatch.setattr(
             runner.httpx,

@@ -6,10 +6,11 @@ import logging
 from time import time_ns
 
 import httpx
+from sqlalchemy import Connection
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidHandshake
 
-from baqs.db import make_engine
+from baqs.db import make_engine, worker_connection
 from baqs.logging_config import configure_logging
 from baqs.market_data.repository import STREAM_IDLE_TIMEOUT_SECONDS, CandleStore, MarketStreamStore
 from baqs.market_data.rest import PUBLIC_BASE_URL, PublicFuturesREST
@@ -43,7 +44,16 @@ async def run_collector() -> None:
         raise RuntimeError("Collector only operates in PAPER research mode")
     configure_logging(settings.log_level)
     engine = make_engine(settings)
-    stream_store = MarketStreamStore(engine)
+    try:
+        with worker_connection(engine, "collector") as connection:
+            logger.info("Public collector worker lock acquired")
+            await _collect(connection)
+    finally:
+        engine.dispose()
+
+
+async def _collect(connection: Connection) -> None:
+    stream_store = MarketStreamStore(connection)
     loop = asyncio.get_running_loop()
     backoff = 1.0
     try:
@@ -52,7 +62,7 @@ async def run_collector() -> None:
             base_url=PUBLIC_BASE_URL, timeout=10.0, follow_redirects=False
         ) as client:
             rest = PublicFuturesREST(client)
-            service = PublicMarketDataService(rest, CandleStore(engine))
+            service = PublicMarketDataService(rest, CandleStore(connection))
             while True:
                 try:
                     async with connect(
@@ -105,7 +115,7 @@ async def run_collector() -> None:
                 await asyncio.sleep(backoff)
                 backoff = min(30.0, backoff * 2)
     finally:
-        engine.dispose()
+        stream_store.record_message(None)
 
 
 def main() -> None:

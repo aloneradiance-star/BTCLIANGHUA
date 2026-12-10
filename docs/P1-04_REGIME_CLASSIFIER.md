@@ -90,7 +90,12 @@ out-of-order observations and corrupt gate state fail closed.
   High-risk triggers may require adjustment against a validated volatility
   baseline; backtest and forward testing are outside Phase 1.
 - Rule thresholds and EMA conventions are initial research defaults.
-- No historical out-of-order rewrite or concurrent multi-writer support.
+- No historical out-of-order rewrite. The classifier runner requires direct
+  PostgreSQL and holds its own session advisory lock across each observation
+  and poll. A second runner (including `--once`) exits before observing
+  data. After database session loss, restart the runner to restore gate state
+  from the last committed snapshot. The lock applies to the runner, not to
+  callers invoking the research service directly.
 - Computing full 2920-bar Decimal features every 5m is correct but not yet
   performance-optimized. Cache/benchmark before any production operation.
 - A CI-green pure classifier does not prove robust real-time trading quality.

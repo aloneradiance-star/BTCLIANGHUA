@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from time import time_ns
 from typing import Literal
 
-from sqlalchemy import Engine, select
+from sqlalchemy import Connection, Engine, select
 from sqlalchemy.orm import Session
 
 from baqs.market_data.schema import INTERVAL_MS, CandleConflict, FinalCandle
@@ -29,7 +29,7 @@ def _milliseconds(value: datetime) -> int:
 class MarketStreamStore:
     """Share the combined public stream status between one collector and the API."""
 
-    def __init__(self, engine: Engine) -> None:
+    def __init__(self, engine: Engine | Connection) -> None:
         self.engine = engine
 
     def record_message(self, received_ms: int | None) -> None:
@@ -58,7 +58,7 @@ class MarketStreamStore:
 
 
 class CandleStore:
-    def __init__(self, engine: Engine) -> None:
+    def __init__(self, engine: Engine | Connection) -> None:
         self.engine = engine
 
     def upsert_many(self, candles: Sequence[FinalCandle]) -> list[StoreResult]:
