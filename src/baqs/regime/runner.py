@@ -1,4 +1,4 @@
-"""Manual or opt-in read-only classifier loop. PAPER research mode exclusively."""
+"""Manual or opt-in public regime observation loop. PAPER research mode exclusively."""
 
 import argparse
 import asyncio
@@ -6,7 +6,7 @@ import json
 import logging
 from datetime import UTC, datetime
 
-from baqs.db import make_engine
+from baqs.db import make_engine, worker_connection
 from baqs.logging_config import configure_logging
 from baqs.market_data.schema import SYMBOLS
 from baqs.regime.rules import RegimeUnavailable
@@ -33,21 +33,23 @@ async def run(*, once: bool = False, poll_seconds: int = 15) -> None:
         raise ValueError("Poll interval must be between 5 and 300 seconds")
     configure_logging(settings.log_level)
     engine = make_engine(settings)
-    service = RegimeResearchService(engine)
     try:
-        while True:
-            now_ms = int(datetime.now(UTC).timestamp() * 1000)
-            for symbol in sorted(SYMBOLS):
-                try:
-                    output = service.observe_current(symbol, clock_ms=now_ms)
-                    print(json.dumps(output, ensure_ascii=False, default=str))
-                except RegimeUnavailable as exc:
-                    logger.warning("%s: market state unavailable: %s", symbol, exc)
-                    if once:
-                        raise
-            if once:
-                break
-            await asyncio.sleep(poll_seconds)
+        with worker_connection(engine, "classifier") as connection:
+            logger.info("Public classifier worker lock acquired")
+            service = RegimeResearchService(connection)
+            while True:
+                now_ms = int(datetime.now(UTC).timestamp() * 1000)
+                for symbol in sorted(SYMBOLS):
+                    try:
+                        output = service.observe_current(symbol, clock_ms=now_ms)
+                        print(json.dumps(output, ensure_ascii=False, default=str))
+                    except RegimeUnavailable as exc:
+                        logger.warning("%s: market state unavailable: %s", symbol, exc)
+                        if once:
+                            raise
+                if once:
+                    break
+                await asyncio.sleep(poll_seconds)
     finally:
         engine.dispose()
 

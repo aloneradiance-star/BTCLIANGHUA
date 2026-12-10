@@ -108,6 +108,24 @@ def test_end_to_end_range_switch_requires_three_5m_closes(full_history: Engine) 
         assert session.scalar(select(func.count()).select_from(RegimeSnapshot)) == 3
 
 
+def test_connection_bound_observation_commits_and_restores_gate(full_history: Engine) -> None:
+    with full_history.connect() as connection:
+        initial = RegimeResearchService(connection).observe(
+            "BTCUSDT", close_ms=ANCHOR_MS, clock_ms=ANCHOR_MS + 1
+        )
+        assert not connection.in_transaction()
+    with full_history.connect() as restarted:
+        service = RegimeResearchService(restarted)
+        assert service.observe("BTCUSDT", close_ms=ANCHOR_MS, clock_ms=ANCHOR_MS + 2) == initial
+        resumed = service.observe(
+            "BTCUSDT", close_ms=ANCHOR_MS + FIVE_MIN, clock_ms=ANCHOR_MS + FIVE_MIN + 1
+        )
+        assert resumed["features"]["gate_state"]["confirmations"] == 2
+        assert not restarted.in_transaction()
+    with Session(full_history) as session:
+        assert session.scalar(select(func.count()).select_from(RegimeSnapshot)) == 2
+
+
 def test_high_risk_recovery_survives_reloading_persisted_confirmations(
     full_history: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:

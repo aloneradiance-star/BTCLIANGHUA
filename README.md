@@ -41,6 +41,10 @@ python -m baqs.market_data.runner
 ```
 Only public REST time/klines and public WebSocket `/market/stream` are used.
 This research collector is **not enabled automatically** by the API server.
+Both continuous public workers require a direct PostgreSQL database and
+acquire separate session locks. A second collector or classifier on the
+same database exits immediately. Restart a worker after database session
+loss; it cannot continue writing on a replacement connection.
 See `docs/P1-02_PUBLIC_DATA.md` for finalized-candle rules, gap repair and
 limitations. The `GET /api/v1/market/health` endpoint reports the collector
 connection status and per-feed candle quality. `GET /api/v1/health` returns

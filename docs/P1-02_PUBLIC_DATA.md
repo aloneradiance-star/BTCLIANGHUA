@@ -32,7 +32,16 @@ alembic upgrade head
 # Explicitly enable ONLY the public data collector:
 python -m baqs.market_data.runner
 ```
-The research runner does not start automatically when the API service starts. Its runtime is restricted to `PAPER`. Run one collector instance per database; concurrent multi-process writes are not supported in Phase 1.
+The research runner does not start automatically when the API service starts.
+Its runtime is restricted to `PAPER`. Use a direct PostgreSQL connection:
+the collector obtains an exclusive session-level advisory lock before
+clearing the receipt or opening a public stream. A second collector exits
+without changing the current receipt. The classifier has its own lock.
+Candle and receipt transactions use the collector's owning session; if
+that session is lost, the worker exits and must be restarted. A normally
+stopped worker clears the receipt. After abrupt loss, the existing 30-second
+receipt timeout still applies. SQLite remains for offline service fixtures.
+Do not use transaction-pooling proxies or mixed old/new worker versions.
 
 A clean start fetches a bounded last-120-bar REST history for each feed after establishing the WebSocket. On reconnect, re-fetch overlapping finalized history and repair detected gaps. Bounded repair limits prevent unbounded burst traffic after prolonged outages. When the range exceeds the budget, ingestion stays unhealthy and requires controlled manual backfill.
 
@@ -66,4 +75,8 @@ Migration `0002_market_stream` adds the collector state table. Apply it with
 - https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/market
 
 ## Future engineering
-Add an advisory DB lock to prohibit multiple concurrent collectors, configurable bounded initial backfill, durable health event table, live stream outage soak tests and comprehensive historical reconciliation. Current API shows the most recent 240-bar quality window, not a historical certification.
+Future engineering includes configurable bounded initial backfill, a durable
+health event table, public stream outage soak tests and comprehensive
+historical reconciliation. Current API shows the most recent 240-bar
+quality window, not a historical certification. Coordinate manual history
+backfills with the collector to avoid overlapping writes.
