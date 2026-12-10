@@ -24,9 +24,12 @@ from baqs.db import WorkerLockLost, make_engine
 from baqs.market_data import repository
 from baqs.market_data import runner as collector
 from baqs.market_data.repository import CandleStore, MarketStreamStore
-from baqs.market_data.schema import INTERVAL_MS, SYMBOLS
+from baqs.market_data.schema import INTERVAL_MS, SYMBOLS, from_rest_row
 from baqs.models import Candle, RegimeSnapshot
+from baqs.operations import paper_soak
+from baqs.operations.coverage import audit_coverage
 from baqs.regime import runner as classifier
+from baqs.regime.gate import GateState
 from baqs.regime.rules import RegimeUnavailable
 from baqs.settings import Settings
 
@@ -153,6 +156,7 @@ def test_paper_day_recovers_all_feeds_and_gate_after_outages(
     monkeypatch.setattr(classifier, "datetime", Clock)
     monkeypatch.setattr(collector, "time_ns", lambda: clock_ms * 1_000_000)
     monkeypatch.setattr(repository, "time_ns", lambda: clock_ms * 1_000_000)
+    monkeypatch.setattr(paper_soak, "time_ns", lambda: clock_ms * 1_000_000)
     # Virtual time advances in minutes/hours while real network IO takes seconds.
     monkeypatch.setattr(collector, "STREAM_RECEIPT_INTERVAL_SECONDS", 0)
     for runner in (collector, classifier):
@@ -252,6 +256,9 @@ def test_paper_day_recovers_all_feeds_and_gate_after_outages(
                 assert item["features"]["signal_allowed"] is False
                 assert item["features"]["gate_state"]["confirmations"] == confirmations
                 assert ("PROCESSING_GAP_RESET" in item["reasons"]) == reset
+            sample = paper_soak.observe(client, 0, 0)
+            assert sample.fully_ready
+            assert all(item.regime == regime for item in sample.regimes.values())
 
         def unavailable(reason: str) -> None:
             assert client.get("/api/v1/health").status_code == 503
@@ -260,6 +267,8 @@ def test_paper_day_recovers_all_feeds_and_gate_after_outages(
                 item["status"] == "UNAVAILABLE" and item["reason"] == reason
                 for item in result["symbols"].values()
             )
+            sample = paper_soak.observe(client, 0, 0)
+            assert not sample.market_ready and not sample.fully_ready
 
         async with serve(serve_connection, "127.0.0.1", 0) as server:
             port = server.sockets[0].getsockname()[1]
@@ -370,3 +379,89 @@ def test_paper_day_recovers_all_feeds_and_gate_after_outages(
                 )
     assert total_candles == 10_280
     assert snapshot_count() == 18
+
+
+def test_paper_exact_audit_counts_missing_and_corrupt_snapshots(
+    paper_database: tuple[Engine, Settings],
+) -> None:
+    engine, _ = paper_database
+    start, end = ANCHOR, ANCHOR + HOUR
+    bars = []
+    for symbol in SYMBOLS:
+        for timeframe, step in INTERVAL_MS.items():
+            for stamp in range(start, end, step):
+                bar = from_rest_row(symbol, timeframe, _rest_row(stamp, step), end)
+                assert bar is not None
+                bars.append(bar)
+    CandleStore(engine).upsert_many(bars)
+
+    def snapshot(symbol: str, close: int) -> RegimeSnapshot:
+        return RegimeSnapshot(
+            symbol=symbol,
+            timeframe="5m",
+            candle_open_time=_moment(close - FIVE_MIN),
+            candle_close_time=_moment(close),
+            classifier_version="rules-0.1",
+            regime="TRANSITION",
+            reasons=["FIXTURE"],
+            features={
+                "gate_state": GateState(last_processed_ms=close).as_dict(),
+                "signal_allowed": False,
+                "probability_calibrated": False,
+                "source_15m_close_ms": close // 900_000 * 900_000,
+                "source_1h_close_ms": close // HOUR * HOUR,
+            },
+        )
+
+    with Session(engine) as session:
+        for symbol in SYMBOLS:
+            for close in range(start + FIVE_MIN, end + 1, FIVE_MIN):
+                if symbol == "ETHUSDT" and close == end:
+                    continue
+                row = snapshot(symbol, close)
+                if symbol == "BTCUSDT" and close == end:
+                    row.features["source_1h_close_ms"] = end + HOUR
+                session.add(row)
+        session.commit()
+
+    report = audit_coverage(engine, start, end)
+    assert report["status"] == "GAP" and report["read_only"] is True
+    assert report["isolation"] == "REPEATABLE READ"
+    assert all(item["status"] == "READY" for item in report["candles"].values())
+    btc = report["regimes"]["BTCUSDT"]
+    eth = report["regimes"]["ETHUSDT"]
+    assert btc["expected_snapshots"] == eth["expected_snapshots"] == 12
+    assert btc["present_rows"] == 12 and btc["invalid_snapshot_count"] == 1
+    assert eth["present_rows"] == 11 and eth["invalid_snapshot_count"] == 0
+    assert btc["missing_valid_closes"] == eth["missing_valid_closes"] == 1
+    assert btc["first_missing_close_ms"] == eth["first_missing_close_ms"] == end
+
+    with Session(engine) as session:
+        corrupt = session.scalar(
+            select(RegimeSnapshot).where(
+                RegimeSnapshot.symbol == "BTCUSDT", RegimeSnapshot.candle_close_time == _moment(end)
+            )
+        )
+        assert corrupt is not None
+        corrupt.features = snapshot("BTCUSDT", end).features
+        session.add(snapshot("ETHUSDT", end))
+        session.commit()
+
+    complete = audit_coverage(engine, start, end)
+    assert complete["status"] == "READY"
+    assert sum(item["present_bars"] for item in complete["candles"].values()) == 154
+    assert all(item["valid_snapshots"] == 12 for item in complete["regimes"].values())
+    partial = audit_coverage(engine, start + 1000, end)
+    assert partial["status"] == "INSUFFICIENT_INTERVAL"
+    assert partial["candles"]["BTCUSDT/1h"]["required_bars"] == 0
+
+    with Session(engine) as session:
+        candle = session.get(Candle, ("ETHUSDT", "1m", _moment(start + MINUTE)))
+        assert candle is not None
+        session.delete(candle)
+        session.commit()
+    missing_candle = audit_coverage(engine, start, end)
+    assert missing_candle["status"] == "GAP"
+    eth_minutes = missing_candle["candles"]["ETHUSDT/1m"]
+    assert eth_minutes["present_bars"] == 59
+    assert eth_minutes["first_missing_open_ms"] == start + MINUTE

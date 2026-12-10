@@ -72,3 +72,6 @@ to the documented provider endpoints, completed history warm-up, and a
 separate timed run with recorded availability, feed completeness, recovery
 latency and classification coverage. These tests require no exchange
 credentials, account access, or real trading capabilities.
+
+The bounded timed-report command is documented in
+[P3-03 soak measurement](P3-03_PAPER_SOAK.md).

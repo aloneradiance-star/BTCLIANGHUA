@@ -72,6 +72,12 @@ Tests use offline SQLite fixtures; no network or Binance credentials are require
 See [P3-02 PAPER recovery](docs/P3-02_PAPER_RECOVERY.md) for the
 PostgreSQL/loopback exchange outage-recovery test and the real-market
 acceptance boundary.
+For a bounded real-time read-only observation of the local PAPER stack:
+```bash
+python -m baqs.operations.paper_soak --duration-seconds 86400 --poll-seconds 15 --output-dir evidence/paper-day
+```
+See [P3-03 soak measurement](docs/P3-03_PAPER_SOAK.md) for prerequisites,
+coverage audit, report interpretation and exit status.
 Migration smoke test (SQLite) using a temporary file:
 ```bash
 BAQS_DATABASE_URL=sqlite:////tmp/baqs-migration-smoke.db alembic upgrade head
