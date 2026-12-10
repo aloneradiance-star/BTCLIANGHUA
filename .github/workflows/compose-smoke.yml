@@ -80,6 +80,23 @@ jobs:
           test "$status" = 503
           jq -e '.status == "DEGRADED" and .database == "UNAVAILABLE" and
             .execution_enabled == false' "$RUNNER_TEMP/baqs-health.json" > /dev/null
+          for route in market/health market/history-readiness market/candles market/regimes \
+            'market/backtest-readiness?start_ms=0&end_ms=60000'; do
+            status=$(curl --silent --show-error --max-time 15 \
+              --output "$RUNNER_TEMP/baqs-unavailable.json" --write-out '%{http_code}' \
+              "http://127.0.0.1:8000/api/v1/$route")
+            test "$status" = 503
+            jq -e '.status == "UNAVAILABLE" and .reason == "DATABASE_UNAVAILABLE" and
+              .execution_enabled == false' "$RUNNER_TEMP/baqs-unavailable.json" > /dev/null
+          done
+
+      - name: Verify database recovery
+        run: |
+          set -euo pipefail
+          docker compose start db
+          curl --fail --silent --show-error --retry 20 --retry-all-errors --retry-delay 2 \
+            --retry-max-time 45 --max-time 5 http://127.0.0.1:8000/api/v1/market/health \
+            | jq -e '.collector.status == "NOT_STARTED" and .execution_enabled == false' > /dev/null
 
       - name: Collect container diagnostics
         if: failure()

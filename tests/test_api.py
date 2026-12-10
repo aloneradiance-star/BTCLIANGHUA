@@ -5,7 +5,7 @@ from decimal import Decimal
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine
+from sqlalchemy import Engine, create_engine
 from sqlalchemy.orm import Session
 
 from baqs.api import create_app
@@ -231,6 +231,31 @@ def test_no_write_or_trading_routes(db_engine: Engine) -> None:
         assert "order" not in path.lower()
         assert "account" not in path.lower()
         assert set(operations).issubset({"get"})
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/v1/market/health",
+        "/api/v1/market/history-readiness",
+        "/api/v1/market/backtest-readiness?start_ms=0&end_ms=60000",
+        "/api/v1/market/candles",
+        "/api/v1/market/regimes",
+        "/api/v1/market/regimes?timeframe=15m",
+    ],
+)
+def test_market_database_failure_returns_explicit_503(path: str) -> None:
+    engine = create_engine("sqlite:///:memory:")  # No migrated tables.
+    try:
+        response = client_for(engine).get(path)
+        assert response.status_code == 503
+        assert response.json() == {
+            "status": "UNAVAILABLE",
+            "reason": "DATABASE_UNAVAILABLE",
+            "execution_enabled": False,
+        }
+    finally:
+        engine.dispose()
 
 
 def test_regime_timeframe_default_is_documented(db_engine: Engine) -> None:
