@@ -8,7 +8,7 @@ from time import time_ns
 import httpx
 from sqlalchemy import Connection
 from websockets.asyncio.client import connect
-from websockets.exceptions import ConnectionClosed, InvalidHandshake
+from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatus
 
 from baqs.db import make_engine, worker_connection
 from baqs.logging_config import configure_logging
@@ -19,6 +19,7 @@ from baqs.market_data.schema import (
     SYMBOLS,
     InvalidCandle,
     MarketDataError,
+    PublicAccessRestricted,
     from_ws_message,
 )
 from baqs.market_data.service import PublicMarketDataService
@@ -48,6 +49,9 @@ async def run_collector() -> None:
         with worker_connection(engine, "collector") as connection:
             logger.info("Public collector worker lock acquired")
             await _collect(connection)
+    except PublicAccessRestricted:
+        logger.error("Public access restricted (HTTP 451); collector stopped")
+        raise
     finally:
         engine.dispose()
 
@@ -98,6 +102,8 @@ async def _collect(connection: Connection) -> None:
                                     next_receipt = current + STREAM_RECEIPT_INTERVAL_SECONDS
                         finally:
                             stream_store.record_message(None)
+                except PublicAccessRestricted:
+                    raise
                 except (
                     ConnectionClosed,
                     InvalidHandshake,
@@ -107,6 +113,8 @@ async def _collect(connection: Connection) -> None:
                     json.JSONDecodeError,
                     httpx.HTTPError,
                 ) as exc:
+                    if isinstance(exc, InvalidStatus) and exc.response.status_code == 451:
+                        raise PublicAccessRestricted("Public WebSocket returned HTTP 451") from exc
                     logger.warning(
                         "Public market stream unhealthy; reconnecting: %s", type(exc).__name__
                     )

@@ -45,11 +45,15 @@ Both continuous public workers require a direct PostgreSQL database and
 acquire separate session locks. A second collector or classifier on the
 same database exits immediately. Restart a worker after database session
 loss; it cannot continue writing on a replacement connection.
+An explicit public HTTP 451 refusal stops the collector and clears its
+receipt. Verify the provider's access conditions before restarting.
 See `docs/P1-02_PUBLIC_DATA.md` for finalized-candle rules, gap repair and
 limitations. The `GET /api/v1/market/health` endpoint reports the collector
 connection status and per-feed candle quality. `GET /api/v1/health` returns
 HTTP 503 when the collector is unavailable or any feed has missing, stale
 or gapped data.
+The read-only market endpoints return HTTP 503 with
+`reason=DATABASE_UNAVAILABLE` if a database operation fails.
 
 ## Docker development
 ```bash
@@ -65,6 +69,9 @@ ruff format --check .
 mypy src
 ```
 Tests use offline SQLite fixtures; no network or Binance credentials are required.
+See [P3-02 PAPER recovery](docs/P3-02_PAPER_RECOVERY.md) for the
+PostgreSQL/loopback exchange outage-recovery test and the real-market
+acceptance boundary.
 Migration smoke test (SQLite) using a temporary file:
 ```bash
 BAQS_DATABASE_URL=sqlite:////tmp/baqs-migration-smoke.db alembic upgrade head

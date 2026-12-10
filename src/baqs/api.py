@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from typing import cast
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse
 from sqlalchemy import Engine, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -52,9 +53,22 @@ def create_app(*, settings: Settings | None = None, engine: Engine | None = None
         description="Read-only public market research. No orders or account access.",
         version="0.1.0",
         lifespan=lifespan,
+        responses={503: {"description": "Database or market data unavailable"}},
     )
     app.state.settings = runtime_settings
     app.state.engine = engine
+
+    @app.exception_handler(SQLAlchemyError)
+    async def database_unavailable(_: Request, exc: SQLAlchemyError) -> JSONResponse:
+        logger.warning("Market database operation failed: %s", type(exc).__name__)
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "UNAVAILABLE",
+                "reason": "DATABASE_UNAVAILABLE",
+                "execution_enabled": False,
+            },
+        )
 
     @app.get("/api/v1/health")
     def health(request: Request, response: Response) -> dict[str, object]:

@@ -6,7 +6,12 @@ import httpx
 import pytest
 
 from baqs.market_data.rest import PublicFuturesREST
-from baqs.market_data.schema import CandleGap, InvalidCandle, MarketDataError
+from baqs.market_data.schema import (
+    CandleGap,
+    InvalidCandle,
+    MarketDataError,
+    PublicAccessRestricted,
+)
 
 STEP = 60_000
 
@@ -127,3 +132,22 @@ def test_http_403_fail_closed() -> None:
                 await PublicFuturesREST(client).server_time_ms()
 
     asyncio.run(run())
+
+
+def test_http_451_is_terminal_on_first_public_request() -> None:
+    calls = 0
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(451)
+
+    async def run() -> None:
+        async with httpx.AsyncClient(
+            base_url="https://fapi.binance.com", transport=httpx.MockTransport(handler)
+        ) as client:
+            with pytest.raises(PublicAccessRestricted, match="HTTP 451"):
+                await PublicFuturesREST(client).server_time_ms()
+
+    asyncio.run(run())
+    assert calls == 1

@@ -17,6 +17,7 @@ from baqs.market_data.schema import (
     FundingRateRecord,
     InvalidCandle,
     MarketDataError,
+    PublicAccessRestricted,
     from_funding_row,
     from_rest_row,
 )
@@ -60,6 +61,8 @@ class PublicFuturesREST:
                     raise MarketDataError("Public REST connection failed") from exc
             except httpx.HTTPStatusError as exc:
                 status = exc.response.status_code
+                if status == 451:
+                    raise PublicAccessRestricted("Public REST returned HTTP 451") from exc
                 if status not in {429, 500, 502, 503, 504} or attempt == 2:
                     raise MarketDataError(f"Public REST returned HTTP {status}") from exc
                 if status == 429:

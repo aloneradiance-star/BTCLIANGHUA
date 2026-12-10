@@ -13,6 +13,10 @@ class MarketDataError(Exception):
     """Public market-data quality or connectivity failure."""
 
 
+class PublicAccessRestricted(MarketDataError):
+    """The public exchange endpoint returned a terminal HTTP 451 refusal."""
+
+
 class InvalidCandle(MarketDataError):
     """Malformed, inconsistent or unsupported candle."""
 

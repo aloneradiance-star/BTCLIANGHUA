@@ -47,6 +47,11 @@ A clean start fetches a bounded last-120-bar REST history for each feed after es
 
 Normal WebSocket closures and connection failures both delay the next attempt. Consecutive retries start at one second and increase up to 30 seconds. Processing a finalized candle resets the delay. When the REST clock only covers part of a gap, the collector retries reconciliation before storing the later WebSocket candle.
 
+A public REST HTTP 451 or WebSocket handshake HTTP 451 is a terminal access
+refusal. The collector clears its receipt and exits instead of retrying the
+refused connection. No alternate endpoint is attempted. Restart only after
+the provider permits access.
+
 The offline collector-flow test starts a loopback WebSocket and mocks public REST.
 It exercises normal closure, an abnormal closure and a simulated six-hour gap,
 then checks exact persisted coverage for all eight feeds.
