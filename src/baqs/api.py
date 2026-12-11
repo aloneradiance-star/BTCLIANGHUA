@@ -22,6 +22,7 @@ from baqs.market_data.repository import (
 )
 from baqs.market_data.schema import INTERVAL_MS
 from baqs.models import Candle, RegimeSnapshot
+from baqs.operations.soak_binding import BINDING_PATH, KEY_FIRST, KEY_LAST, api_binding_present
 from baqs.regime.service import RegimeResearchService
 from baqs.settings import Settings, get_settings
 
@@ -119,6 +120,22 @@ def create_app(*, settings: Settings | None = None, engine: Engine | None = None
             },
             "execution_enabled": False,
         }
+
+    @app.get(BINDING_PATH)
+    def soak_binding(
+        request: Request,
+        response: Response,
+        challenge: int = Query(..., ge=KEY_FIRST, le=KEY_LAST),
+    ) -> dict[str, object]:
+        """Check a local monitor's transient lock without acquiring a lock or writing."""
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            matched = api_binding_present(_engine(request), challenge)
+        except (SQLAlchemyError, OSError):
+            matched = False
+        if not matched:
+            response.status_code = 503
+        return {"status": "MATCHED" if matched else "UNAVAILABLE", "execution_enabled": False}
 
     @app.get("/api/v1/market/history-readiness")
     def history_readiness(request: Request) -> dict[str, object]:

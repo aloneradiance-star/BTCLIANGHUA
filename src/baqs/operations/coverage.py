@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from baqs.market_data.repository import CandleStore
 from baqs.market_data.schema import INTERVAL_MS, SYMBOLS
 from baqs.models import RegimeSnapshot
+from baqs.operations.soak_binding import binding_present
 from baqs.regime.gate import FIVE_MIN_MS, GateState
 from baqs.regime.rules import REGIME_VERSION
 
@@ -86,7 +87,9 @@ def _snapshot_coverage(
     }
 
 
-def audit_coverage(engine: Engine, start_ms: int, end_ms: int) -> dict[str, object]:
+def audit_coverage(
+    engine: Engine, start_ms: int, end_ms: int, *, binding_key: int | None = None
+) -> dict[str, object]:
     """Read one PostgreSQL snapshot; never change monitored database rows."""
     if engine.dialect.name != "postgresql":
         return {"status": "UNAVAILABLE", "reason": "POSTGRESQL_REQUIRED"}
@@ -101,6 +104,8 @@ def audit_coverage(engine: Engine, start_ms: int, end_ms: int) -> dict[str, obje
             connection.execute(text("SET LOCAL statement_timeout = '15s'"))
             if connection.scalar(text("SHOW transaction_read_only")) != "on":
                 return {"status": "UNAVAILABLE", "reason": "READ_ONLY_NOT_CONFIRMED"}
+            if binding_key is not None and not binding_present(connection, binding_key):
+                return {"status": "UNAVAILABLE", "reason": "DATABASE_BINDING_UNVERIFIED"}
             store = CandleStore(connection)
             for symbol in sorted(SYMBOLS):
                 for timeframe, step in INTERVAL_MS.items():
@@ -122,6 +127,8 @@ def audit_coverage(engine: Engine, start_ms: int, end_ms: int) -> dict[str, obje
                         "window_end_ms": end,
                     }
                 regimes[symbol] = _snapshot_coverage(connection, symbol, start_ms, end_ms)
+            if binding_key is not None and not binding_present(connection, binding_key):
+                return {"status": "UNAVAILABLE", "reason": "DATABASE_BINDING_UNVERIFIED"}
     except (SQLAlchemyError, OSError):
         return {"status": "UNAVAILABLE", "reason": "DATABASE_AUDIT_FAILED"}
 
@@ -135,6 +142,7 @@ def audit_coverage(engine: Engine, start_ms: int, end_ms: int) -> dict[str, obje
         "status": status,
         "read_only": True,
         "isolation": "REPEATABLE READ",
+        "database_binding_status": "MATCHED" if binding_key is not None else "NOT_CHECKED",
         "candles": candles,
         "regimes": regimes,
     }

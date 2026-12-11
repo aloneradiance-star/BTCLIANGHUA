@@ -9,8 +9,9 @@ and API are separately managed while the monitor runs.
 
 Use a local, migrated PostgreSQL deployment in PAPER mode. The monitor's
 `BAQS_DATABASE_URL` must refer to the same database as the API and workers.
-The monitor does not infer database identity from the API. A genuine
-market acceptance run requires legitimate provider access, completed
+The monitor now automatically checks that its database and the API share
+the same PostgreSQL database at the binding checkpoints below. A genuine
+market acceptance run still requires legitimate provider access, completed
 historical warm-up and verified worker startup.
 
 ```bash
@@ -25,6 +26,46 @@ The API address is fixed to `http://127.0.0.1:<port>`. Duration is explicit
 HTTP request has a five-second timeout. External HTTP endpoints, redirects
 and proxy discovery are disabled for this monitor. The database audit has
 a five-second connection timeout and a fifteen-second statement timeout.
+
+### Same-database binding (P3-05)
+
+The monitor generates a per-run random advisory-lock challenge in a
+reserved one-`bigint` namespace, separate from the two-integer public
+worker locks. It holds this session lock on a detached PostgreSQL
+connection until the run ends, without holding a transaction open
+between checks. The local API exposes `GET /api/v1/market/soak-binding`
+with a bounded integer `challenge` query parameter. It uses a read-only
+transaction to look for the granted exclusive challenge in `pg_locks`,
+filtered to the **current database**. It never acquires a lock. It returns
+only `MATCHED` (200) or `UNAVAILABLE` (503) plus `execution_enabled=false`;
+the response is non-cacheable. No schema change, persistent marker,
+privilege grant, database URL or database identifier is needed.
+
+Binding is mandatory before observing, before and after each successful
+sample, and around the final audit. The original lock owner must still
+hold the challenge; the coverage transaction independently verifies the
+challenge before and after reading coverage. A mismatch, owner-session
+loss, old API without this endpoint, missing proof, or malformed response
+ends the capture without accepting its coverage. The monitor never
+reacquires a lost challenge during a run. An unsafe response still stops
+immediately, without any further probe or audit. The five-second HTTP
+timeout and the five-second binding SQL statement timeout apply per check;
+binding overhead counts against the scheduled observation time.
+
+The sample ledger records `database_binding_status`, and the summary
+reports the binding method, preflight and last statuses, and number of
+matched observations. Neither includes the challenge itself. The
+ephemeral challenge is not a credential and can appear in ordinary local
+HTTP access logs. All session locks release when the session closes.
+
+This protects against accidental cross-database pairing in a single
+local API deployment and detects lock loss at the checkpoints. It is
+not authentication against a malicious API/database operator, an
+attestation of provider provenance, a proof of continuous connectivity,
+or a guarantee for a proxy dispatching requests to multiple databases.
+Use one trusted local API implementation and the same direct PostgreSQL
+database for all workers and the monitor. Do not deploy this verification
+against replay fixtures as a real-market acceptance.
 
 Choose a new output directory for each run. Existing evidence is preserved.
 `samples.jsonl` contains one sanitized observation per completed polling
@@ -78,13 +119,18 @@ it measures persisted completeness as of the final database snapshot.
 - `capture_status=COMPLETE` means the scheduling horizon was reached.
 - `verification_status=READY` requires all scheduled slots captured,
   market and both current classifications ready in every observation,
-  a complete persisted coverage audit, and no unsafe response or detected
+  every database binding check matched, a complete bound persisted
+  coverage audit, and no unsafe response or detected
   clock discontinuity.
 - `DEGRADED` records observed or persisted quality failures.
   `INCOMPLETE` records missing samples, interruption or insufficient
   complete intervals. `UNAVAILABLE` records an unavailable audit or
   explicitly unsafe response. Exit code 0 requires READY; other measured
   outcomes return 2 with evidence.
+- `capture_status=BINDING_UNVERIFIED` and `verification_status=UNAVAILABLE`
+  mean the API/monitor database or audit binding could not be established
+  or persisted through the capture; any partial ledger remains evidence
+  of an unsuccessful run.
 
 This is a strict engineering verification result for the observed interval.
 It does not provide continuous uptime guarantees, strategy validation or
@@ -93,7 +139,7 @@ trading authorization.
 ## Offline verification
 
 ```bash
-python -m pytest -q tests/test_paper_soak.py
+python -m pytest -q tests/test_paper_soak.py tests/test_soak_binding.py
 ```
 
 With the dedicated PostgreSQL test URL configured as in P3-02, the
@@ -101,7 +147,7 @@ integrated fixture also verifies observed health before/after outages and
 the exact audit of complete, missing and corrupt fixture records:
 
 ```bash
-python -m pytest -q tests/test_paper_recovery.py
+python -m pytest -q tests/test_paper_recovery.py tests/test_soak_binding.py
 ```
 
 The timed CLI does not start exchange workers. Real public-market soak

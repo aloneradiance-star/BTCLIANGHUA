@@ -3,7 +3,8 @@
 import argparse
 import json
 from collections import Counter
-from dataclasses import asdict, dataclass, field
+from contextlib import ExitStack
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -12,10 +13,12 @@ from typing import cast
 
 import httpx
 from sqlalchemy import Engine, create_engine, make_url
+from sqlalchemy.exc import SQLAlchemyError
 
 from baqs.market_data.repository import STREAM_IDLE_TIMEOUT_SECONDS
 from baqs.market_data.schema import INTERVAL_MS, SYMBOLS
 from baqs.operations.coverage import audit_coverage
+from baqs.operations.soak_binding import BINDING_PATH, RunBinding, binding_session
 from baqs.regime.gate import FIVE_MIN_MS, GateState
 from baqs.regime.rules import REGIME_VERSION, REGIMES
 from baqs.settings import get_settings
@@ -61,6 +64,7 @@ class Observation:
     market_ready: bool
     fully_ready: bool
     unsafe_response: bool
+    database_binding_status: str = "NOT_CHECKED"
 
 
 def _object(value: object) -> dict[str, object]:
@@ -400,6 +404,19 @@ def _validate_duration(duration_seconds: int, poll_seconds: int) -> None:
         raise ValueError("Duration must be 1..604800 seconds; poll interval must be 5..300 seconds")
 
 
+def check_binding(client: httpx.Client, binding: RunBinding | None) -> str:
+    if binding is None:
+        return "LOCK_UNAVAILABLE"
+    if not binding.held():
+        return "LOCK_LOST"
+    probe = _probe(client, f"{BINDING_PATH}?challenge={binding.key}")
+    if probe.state == "UNSAFE_RESPONSE":
+        return "UNSAFE_RESPONSE"
+    if probe.state != "OK" or probe.http_status != 200 or probe.payload.get("status") != "MATCHED":
+        return "API_BINDING_UNVERIFIED"
+    return "MATCHED" if binding.held() else "LOCK_LOST"
+
+
 def capture(
     client: httpx.Client,
     engine: Engine,
@@ -410,24 +427,85 @@ def capture(
 ) -> dict[str, object]:
     _validate_duration(duration_seconds, poll_seconds)
     output_dir.mkdir(parents=True, exist_ok=False)
+    with ExitStack() as stack:
+        interrupted = False
+        try:
+            binding = stack.enter_context(binding_session(engine))
+        except (SQLAlchemyError, OSError):
+            binding = None
+        except KeyboardInterrupt:
+            binding = None
+            interrupted = True
+        return _capture_bound(
+            client,
+            engine,
+            binding,
+            duration_seconds=duration_seconds,
+            poll_seconds=poll_seconds,
+            output_dir=output_dir,
+            interrupted_before_start=interrupted,
+        )
+
+
+def _capture_bound(
+    client: httpx.Client,
+    engine: Engine,
+    binding: RunBinding | None,
+    *,
+    duration_seconds: int,
+    poll_seconds: int,
+    output_dir: Path,
+    interrupted_before_start: bool = False,
+) -> dict[str, object]:
     planned = (duration_seconds + poll_seconds - 1) // poll_seconds
     stats = Statistics()
     start_ms = time_ns() // 1_000_000
     origin = monotonic()
     deadline = origin + duration_seconds
-    status = "COMPLETE"
+    status = "INTERRUPTED" if interrupted_before_start else "COMPLETE"
     clock_discontinuous = False
+    preflight = "NOT_CHECKED"
+    binding_status = "NOT_CHECKED"
+    bound_samples = 0
     slot = 0
     with (output_dir / "samples.jsonl").open("x", encoding="utf-8") as stream:
         try:
-            while slot < planned:
+            if not interrupted_before_start:
+                preflight = binding_status = check_binding(client, binding)
+                if preflight != "MATCHED":
+                    status = (
+                        "UNSAFE_RESPONSE"
+                        if preflight == "UNSAFE_RESPONSE"
+                        else "BINDING_UNVERIFIED"
+                    )
+            while status == "COMPLETE" and slot < planned:
                 target = origin + slot * poll_seconds
                 sleep(max(0, target - monotonic()))
+                binding_status = check_binding(client, binding)
+                if binding_status != "MATCHED":
+                    status = (
+                        "UNSAFE_RESPONSE"
+                        if binding_status == "UNSAFE_RESPONSE"
+                        else "BINDING_UNVERIFIED"
+                    )
+                    break
                 now = monotonic()
                 if now >= deadline:
                     break
                 slot = max(slot, int((now - origin) // poll_seconds))
                 sample = observe(client, slot, round((now - origin) * 1000))
+                if sample.unsafe_response:
+                    binding_status = "NOT_CHECKED_AFTER_UNSAFE"
+                else:
+                    binding_status = check_binding(client, binding)
+                sample = replace(
+                    sample,
+                    database_binding_status=binding_status,
+                    market_ready=sample.market_ready and binding_status == "MATCHED",
+                    fully_ready=sample.fully_ready and binding_status == "MATCHED",
+                    unsafe_response=sample.unsafe_response or binding_status == "UNSAFE_RESPONSE",
+                )
+                bound_samples += binding_status == "MATCHED"
                 stream.write(json.dumps(asdict(sample), sort_keys=True) + "\n")
                 stream.flush()
                 stats.add(sample)
@@ -436,6 +514,9 @@ def capture(
                 )
                 if sample.unsafe_response:
                     status = "UNSAFE_RESPONSE"
+                    break
+                if binding_status != "MATCHED":
+                    status = "BINDING_UNVERIFIED"
                     break
                 slot += 1
             if status == "COMPLETE":
@@ -448,20 +529,39 @@ def capture(
     audit_end_ms = min(end_ms, start_ms + duration_seconds * 1000)
     clock_difference_ms = end_ms - start_ms - elapsed_ms
     audit: dict[str, object]
-    if status == "UNSAFE_RESPONSE":
+    if interrupted_before_start:
+        audit = {"status": "UNAVAILABLE", "reason": "BINDING_INTERRUPTED"}
+    elif status == "UNSAFE_RESPONSE":
         audit = {"status": "UNAVAILABLE", "reason": "UNSAFE_API_RESPONSE"}
+    elif status == "BINDING_UNVERIFIED":
+        audit = {"status": "UNAVAILABLE", "reason": "DATABASE_BINDING_UNVERIFIED"}
     elif clock_discontinuous or abs(clock_difference_ms) > 1000:
         audit = {"status": "UNAVAILABLE", "reason": "CLOCK_DISCONTINUITY"}
     else:
         try:
-            audit = audit_coverage(engine, start_ms, audit_end_ms)
+            binding_status = check_binding(client, binding)
+            if binding_status == "MATCHED" and binding is not None:
+                audit = audit_coverage(engine, start_ms, audit_end_ms, binding_key=binding.key)
+                binding_status = check_binding(client, binding)
+                if binding_status != "MATCHED" or (
+                    audit.get("status") != "UNAVAILABLE"
+                    and audit.get("database_binding_status") != "MATCHED"
+                ):
+                    audit = {"status": "UNAVAILABLE", "reason": "DATABASE_BINDING_UNVERIFIED"}
+            else:
+                audit = {"status": "UNAVAILABLE", "reason": "DATABASE_BINDING_UNVERIFIED"}
+            if binding_status == "UNSAFE_RESPONSE":
+                status = "UNSAFE_RESPONSE"
+                audit = {"status": "UNAVAILABLE", "reason": "UNSAFE_API_RESPONSE"}
+            elif audit.get("reason") == "DATABASE_BINDING_UNVERIFIED" and status != "INTERRUPTED":
+                status = "BINDING_UNVERIFIED"
         except KeyboardInterrupt:
             status = "INTERRUPTED"
             audit = {"status": "UNAVAILABLE", "reason": "AUDIT_INTERRUPTED"}
 
     seen = stats.market.count
     verification_status = "READY"
-    if status == "UNSAFE_RESPONSE":
+    if status in {"UNSAFE_RESPONSE", "BINDING_UNVERIFIED"}:
         verification_status = "UNAVAILABLE"
     elif status == "INTERRUPTED":
         verification_status = "INCOMPLETE"
@@ -488,6 +588,12 @@ def capture(
         "captured_samples": seen,
         "missed_samples": planned - seen,
         "sample_coverage_fraction": _fraction(seen, planned),
+        "database_binding": {
+            "method": "POSTGRESQL_SESSION_ADVISORY_CHALLENGE",
+            "preflight_status": preflight,
+            "last_status": binding_status,
+            "matched_observations": bound_samples,
+        },
         "observations": stats.report(),
         "database_audit": audit,
     }
