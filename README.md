@@ -77,7 +77,13 @@ For a bounded real-time read-only observation of the local PAPER stack:
 python -m baqs.operations.paper_soak --duration-seconds 86400 --poll-seconds 15 --output-dir evidence/paper-day
 ```
 See [P3-03 soak measurement](docs/P3-03_PAPER_SOAK.md) for prerequisites,
-coverage audit, report interpretation and exit status.
+coverage audit, report interpretation and exit status. The P3-05 monitor
+requires automatic same-PostgreSQL-database binding to the API and final
+audit, and preserves failure evidence if the binding is lost. This check
+is local-only and does not establish provider access. Offline test:
+```bash
+python -m pytest -q tests/test_paper_soak.py tests/test_soak_binding.py
+```
 Migration smoke test (SQLite) using a temporary file:
 ```bash
 BAQS_DATABASE_URL=sqlite:////tmp/baqs-migration-smoke.db alembic upgrade head

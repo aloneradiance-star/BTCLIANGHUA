@@ -1,6 +1,7 @@
 """Deterministic local PAPER monitoring without exchange access or wall-clock waits."""
 
 import json
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import Mock
@@ -12,9 +13,20 @@ from sqlalchemy import Engine
 from baqs.market_data.schema import INTERVAL_MS, SYMBOLS
 from baqs.operations import paper_soak
 from baqs.operations.coverage import audit_coverage, complete_bounds
+from baqs.operations.soak_binding import KEY_FIRST, RunBinding
 from baqs.regime.gate import GateState
 
 ANCHOR = 1_735_689_600_000
+CHALLENGE = KEY_FIRST + 123
+
+
+@pytest.fixture(autouse=True)
+def simulated_binding(monkeypatch: pytest.MonkeyPatch) -> None:
+    binding = Mock(spec=RunBinding)
+    binding.key = CHALLENGE
+    binding.held.return_value = True
+    monkeypatch.setattr(paper_soak, "binding_session", lambda *_: nullcontext(binding))
+    monkeypatch.setattr(paper_soak, "check_binding", lambda *_: "MATCHED")
 
 
 class Clock:
@@ -108,7 +120,9 @@ def test_capture_tracks_recovery_and_unresolved_incident(
     db_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     clock = Clock(monkeypatch)
-    audit = Mock(return_value={"status": "READY", "read_only": True})
+    audit = Mock(
+        return_value={"status": "READY", "read_only": True, "database_binding_status": "MATCHED"}
+    )
     monkeypatch.setattr(paper_soak, "audit_coverage", audit)
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -148,14 +162,18 @@ def test_capture_tracks_recovery_and_unresolved_incident(
     assert statistics["distinct_ready_5m_closes"] == {"BTCUSDT": 1, "ETHUSDT": 1}
     assert [row["fully_ready"] for row in _rows(path)] == [True, False, False, True, False]
     assert json.loads((path / "summary.json").read_text("utf-8")) == summary
-    audit.assert_called_once_with(db_engine, ANCHOR + 1000, ANCHOR + 26_000)
+    audit.assert_called_once_with(db_engine, ANCHOR + 1000, ANCHOR + 26_000, binding_key=CHALLENGE)
 
 
 def test_slow_probe_skips_elapsed_slots_without_a_burst(
     db_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     clock = Clock(monkeypatch)
-    monkeypatch.setattr(paper_soak, "audit_coverage", lambda *_: {"status": "READY"})
+    monkeypatch.setattr(
+        paper_soak,
+        "audit_coverage",
+        lambda *_, **__: {"status": "READY", "database_binding_status": "MATCHED"},
+    )
     slowed = False
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -181,7 +199,11 @@ def test_ready_requires_fully_ready_samples_and_complete_audit(
     db_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     clock = Clock(monkeypatch)
-    monkeypatch.setattr(paper_soak, "audit_coverage", lambda *_: {"status": "READY"})
+    monkeypatch.setattr(
+        paper_soak,
+        "audit_coverage",
+        lambda *_, **__: {"status": "READY", "database_binding_status": "MATCHED"},
+    )
 
     def handler(request: httpx.Request) -> httpx.Response:
         code, data = _payload(request.url.path, clock.wall_ms)
@@ -192,6 +214,9 @@ def test_ready_requires_fully_ready_samples_and_complete_audit(
             client, db_engine, duration_seconds=10, poll_seconds=5, output_dir=tmp_path / "report"
         )
     assert result["verification_status"] == "READY"
+    assert result["database_binding"]["matched_observations"] == 2
+    assert result["database_binding"]["preflight_status"] == "MATCHED"
+    assert all(row["database_binding_status"] == "MATCHED" for row in _rows(tmp_path / "report"))
     assert result["observations"]["market_and_classification"]["ready_samples"] == 2
 
 
@@ -288,7 +313,11 @@ def test_interruption_preserves_partial_ledger(
     db_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     clock = Clock(monkeypatch)
-    monkeypatch.setattr(paper_soak, "audit_coverage", lambda *_: {"status": "READY"})
+    monkeypatch.setattr(
+        paper_soak,
+        "audit_coverage",
+        lambda *_, **__: {"status": "READY", "database_binding_status": "MATCHED"},
+    )
 
     def handler(request: httpx.Request) -> httpx.Response:
         if clock.elapsed >= 5:
@@ -356,3 +385,117 @@ def test_output_path_must_be_new_before_network(db_engine: Engine, tmp_path: Pat
             client, db_engine, duration_seconds=10, poll_seconds=5, output_dir=tmp_path
         )
     handler.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "failure", ["LOCK_UNAVAILABLE", "API_BINDING_UNVERIFIED", "UNSAFE_RESPONSE"]
+)
+def test_binding_preflight_stops_before_observation_or_audit(
+    db_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    clock = Clock(monkeypatch)
+    monkeypatch.setattr(paper_soak, "check_binding", lambda *_: failure)
+    audit = Mock(side_effect=AssertionError("Unbound database must not be audited"))
+    monkeypatch.setattr(paper_soak, "audit_coverage", audit)
+    handler = Mock(side_effect=AssertionError("Unbound API must not be sampled"))
+    path = tmp_path / "report"
+    with _client(handler) as client:
+        result = paper_soak.capture(
+            client, db_engine, duration_seconds=10, poll_seconds=5, output_dir=path
+        )
+    assert result["verification_status"] == "UNAVAILABLE"
+    assert result["capture_status"] == (
+        "UNSAFE_RESPONSE" if failure == "UNSAFE_RESPONSE" else "BINDING_UNVERIFIED"
+    )
+    assert result["database_binding"]["preflight_status"] == failure
+    assert result["captured_samples"] == 0 and _rows(path) == []
+    assert clock.elapsed == 0
+    audit.assert_not_called()
+    handler.assert_not_called()
+
+
+def test_interrupted_lock_acquisition_preserves_empty_evidence(
+    db_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    Clock(monkeypatch)
+    monkeypatch.setattr(paper_soak, "binding_session", Mock(side_effect=KeyboardInterrupt))
+    audit = Mock(side_effect=AssertionError("Interrupted preflight must not be audited"))
+    monkeypatch.setattr(paper_soak, "audit_coverage", audit)
+    handler = Mock(side_effect=AssertionError("Interrupted preflight must not probe the API"))
+    path = tmp_path / "report"
+    with _client(handler) as client:
+        result = paper_soak.capture(
+            client, db_engine, duration_seconds=10, poll_seconds=5, output_dir=path
+        )
+    assert result["capture_status"] == "INTERRUPTED"
+    assert result["verification_status"] == "INCOMPLETE"
+    assert result["database_audit"]["reason"] == "BINDING_INTERRUPTED"
+    assert _rows(path) == []
+    handler.assert_not_called()
+    audit.assert_not_called()
+
+
+def test_binding_loss_after_observation_preserves_but_does_not_credit_sample(
+    db_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = Clock(monkeypatch)
+    monkeypatch.setattr(
+        paper_soak, "check_binding", Mock(side_effect=["MATCHED", "MATCHED", "LOCK_LOST"])
+    )
+    audit = Mock(side_effect=AssertionError("Unbound database must not be audited"))
+    monkeypatch.setattr(paper_soak, "audit_coverage", audit)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        code, data = _payload(request.url.path, clock.wall_ms)
+        return httpx.Response(code, json=data)
+
+    path = tmp_path / "report"
+    with _client(handler) as client:
+        result = paper_soak.capture(
+            client, db_engine, duration_seconds=10, poll_seconds=5, output_dir=path
+        )
+    assert result["capture_status"] == "BINDING_UNVERIFIED"
+    assert result["verification_status"] == "UNAVAILABLE"
+    assert result["database_binding"]["matched_observations"] == 0
+    (sample,) = _rows(path)
+    assert sample["database_binding_status"] == "LOCK_LOST"
+    assert not sample["fully_ready"] and not sample["market_ready"]
+    audit.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["AUDIT_UNBOUND", "LOCK_LOST_AFTER_AUDIT"])
+def test_final_audit_requires_same_binding(
+    db_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    clock = Clock(monkeypatch)
+    if failure == "LOCK_LOST_AFTER_AUDIT":
+        monkeypatch.setattr(
+            paper_soak, "check_binding", Mock(side_effect=["MATCHED"] * 6 + ["LOCK_LOST"])
+        )
+    audit = Mock(
+        return_value={
+            "status": "READY",
+            "database_binding_status": "MATCHED" if failure != "AUDIT_UNBOUND" else "NOT_CHECKED",
+        }
+    )
+    monkeypatch.setattr(paper_soak, "audit_coverage", audit)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        code, data = _payload(request.url.path, clock.wall_ms)
+        return httpx.Response(code, json=data)
+
+    path = tmp_path / "report"
+    with _client(handler) as client:
+        result = paper_soak.capture(
+            client, db_engine, duration_seconds=10, poll_seconds=5, output_dir=path
+        )
+    assert result["capture_status"] == "BINDING_UNVERIFIED"
+    assert result["verification_status"] == "UNAVAILABLE"
+    assert result["database_audit"] == {
+        "status": "UNAVAILABLE",
+        "reason": "DATABASE_BINDING_UNVERIFIED",
+    }
+    assert result["database_binding"]["matched_observations"] == 2
+    assert len(_rows(path)) == 2
+    assert str(CHALLENGE) not in (path / "summary.json").read_text("utf-8")
+    audit.assert_called_once_with(db_engine, ANCHOR + 1000, ANCHOR + 11_000, binding_key=CHALLENGE)
