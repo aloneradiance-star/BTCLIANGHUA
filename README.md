@@ -84,6 +84,17 @@ is local-only and does not establish provider access. Offline test:
 ```bash
 python -m pytest -q tests/test_paper_soak.py tests/test_soak_binding.py
 ```
+
+For a delayed PAPER data preflight of one closed UTC day:
+
+```bash
+python -m baqs.operations.archive_day --day 2026-12-12 --archive-dir ./vision-files
+python -m pytest -q tests/test_archive_day.py
+```
+
+See [P3-06 archive preflight](docs/P3-06_VISION_ARCHIVE_PREFLIGHT.md) for the
+official historical archive option, file naming, exit codes and verification scope.
+
 Migration smoke test (SQLite) using a temporary file:
 ```bash
 BAQS_DATABASE_URL=sqlite:////tmp/baqs-migration-smoke.db alembic upgrade head
