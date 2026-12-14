@@ -13,9 +13,9 @@ import pytest
 
 from baqs.market_data.schema import INTERVAL_MS, SYMBOLS
 from baqs.market_data.vision_archive import ArchiveKey, LocalArchiveReader, VisionArchiveReader
-from baqs.operations import archive_day, archive_replay
+from baqs.operations import archive_day, archive_regime_replay, archive_replay
 from baqs.operations.archive_day import audit_archive_day, load_archive_day, main
-from baqs.operations.archive_regime_replay import replay_archive_regimes
+from baqs.operations.archive_regime_replay import replay_archive_regimes, required_warmup_archives
 from baqs.operations.archive_replay import iter_replay_ticks, replay_archive_day
 from baqs.settings import get_settings
 
@@ -104,6 +104,55 @@ def archive_dir(tmp_path):
 
 def run_locally(path):
     return audit_archive_day(LocalArchiveReader(path), DAY, AS_OF, "LOCAL_VISION_FILES")
+
+
+def test_offline_paper_pipeline_uses_verified_archives(archive_dir, capsys, monkeypatch):
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return AS_OF
+
+    def refuse_http(*args, **kwargs):
+        pytest.fail("Local archive acceptance attempted an HTTP request")
+
+    for operation in (archive_day, archive_replay, archive_regime_replay):
+        monkeypatch.setattr(operation, "datetime", FixedClock)
+    monkeypatch.setattr(httpx.Client, "send", refuse_http)
+    monkeypatch.setenv("BAQS_ENVIRONMENT", "PAPER")
+    monkeypatch.setenv("BAQS_LIVE_ENABLED", "false")
+    monkeypatch.setenv("BAQS_DATABASE_URL", "sqlite:///:memory:")
+    warmup = archive_dir / "warmup"
+    warmup.mkdir()
+    prior_keys = tuple(required_warmup_archives(DAY))
+    for key in prior_keys:
+        write_pair(warmup, key)
+
+    args = ["--day", DAY.isoformat(), "--archive-dir", str(archive_dir)]
+    get_settings.cache_clear()
+    try:
+        assert archive_day.main(args) == 0
+        preflight = json.loads(capsys.readouterr().out)
+        assert archive_replay.main(args) == 0
+        replay = json.loads(capsys.readouterr().out)
+        assert archive_regime_replay.main([*args, "--warmup-dir", str(warmup)]) == 0
+        regimes = json.loads(capsys.readouterr().out)
+    finally:
+        get_settings.cache_clear()
+
+    assert preflight["status"] == "VERIFIED"
+    assert sum(feed["bars"] for feed in preflight["feeds"]) == 3696
+    assert sum(rollup["matched"] for rollup in preflight["rollups"]) == 816
+    assert replay["status"] == regimes["status"] == "REPLAYED"
+    assert replay["replayed_ticks"] == 288
+    assert regimes["observations"] == 576
+    assert set(regimes["regimes_by_symbol"]) == SYMBOLS
+    for counts in regimes["regimes_by_symbol"].values():
+        assert sum(counts.values()) == 288
+    assert len(regimes["warmup_sha256_by_file"]) == len(prior_keys) == 74
+    assert set(regimes["warmup_sha256_by_file"]) == {key.filename for key in prior_keys}
+    for report in (replay, regimes):
+        assert report["preflight"]["feeds"] == preflight["feeds"]
+        assert report["live_market_acceptance"] is report["execution_enabled"] is False
 
 
 def test_complete_day_includes_decimal_rollups_and_delayed_provenance(archive_dir):

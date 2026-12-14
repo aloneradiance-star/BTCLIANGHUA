@@ -36,7 +36,8 @@ No real-money mode, execution engine, private account synchronization, or tradin
 - Read `docs/PHASE1_CODEX_BRIEF.md` before modifying code.
 - Implement one GitHub issue per branch and submit a **draft pull request** to `main` with a checklist, migration notes, test commands/results, and limitations.
 - First deliver a short plan, then code and tests, then run the tests, then list changed files and remaining gaps.
-- Do not merge your own PR or promote environments without human approval.
+- The project owner has granted standing approval for Codex to merge verified research and PAPER PRs within the existing scope. Check the current PR head and its CI, preserve dependency order, and respect GitHub branch protections.
+- Obtain separate approval before promoting an environment.
 - Prefer narrowly scoped changes, no speculative AI models or auto-trading infrastructure in Phase 1.
 - Treat unknown API responses and exchange edge cases as untrusted input; validate and log safely.
 
