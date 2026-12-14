@@ -29,6 +29,7 @@ from baqs.settings import get_settings
 Source = Literal["LOCAL_VISION_FILES", "BINANCE_VISION"]
 FeedStatus = Literal["VERIFIED", "MISSING", "UNAVAILABLE", "INVALID", "NOT_CHECKED"]
 DayStatus = Literal["VERIFIED", "INCOMPLETE", "FAILED"]
+VerifiedFeeds = dict[tuple[str, str], VerifiedArchive]
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +68,14 @@ class ArchiveDayReport:
 def audit_archive_day(
     reader: ArchiveReader, day: date, as_of: datetime, source: Source
 ) -> ArchiveDayReport:
+    report, _ = load_archive_day(reader, day, as_of, source)
+    return report
+
+
+def load_archive_day(
+    reader: ArchiveReader, day: date, as_of: datetime, source: Source
+) -> tuple[ArchiveDayReport, VerifiedFeeds | None]:
+    """Keep the same verified bytes for offline consumers; release no partial day."""
     if as_of.utcoffset() is None:
         raise ValueError("Audit time must be timezone-aware")
     as_of = as_of.astimezone(UTC)
@@ -75,7 +84,7 @@ def audit_archive_day(
     start = datetime(day.year, day.month, day.day, tzinfo=UTC)
     end = start + timedelta(days=1)
     feeds: list[FeedCheck] = []
-    valid: dict[tuple[str, str], VerifiedArchive] = {}
+    valid: VerifiedFeeds = {}
     restricted = False
     for symbol in sorted(SYMBOLS):
         for timeframe in INTERVAL_MS:
@@ -118,7 +127,7 @@ def audit_archive_day(
     elif any(feed.status != "VERIFIED" for feed in feeds):
         status = "INCOMPLETE"
 
-    return ArchiveDayReport(
+    report = ArchiveDayReport(
         source,
         as_of.isoformat(),
         start.isoformat(),
@@ -128,6 +137,7 @@ def audit_archive_day(
         tuple(feeds),
         tuple(rollups),
     )
+    return report, valid if status == "VERIFIED" else None
 
 
 def main(argv: list[str] | None = None) -> int:

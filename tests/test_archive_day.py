@@ -3,7 +3,7 @@
 import csv
 import io
 import json
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -13,8 +13,9 @@ import pytest
 
 from baqs.market_data.schema import INTERVAL_MS, SYMBOLS
 from baqs.market_data.vision_archive import ArchiveKey, LocalArchiveReader, VisionArchiveReader
-from baqs.operations import archive_day
-from baqs.operations.archive_day import audit_archive_day, main
+from baqs.operations import archive_day, archive_replay
+from baqs.operations.archive_day import audit_archive_day, load_archive_day, main
+from baqs.operations.archive_replay import iter_replay_ticks, replay_archive_day
 from baqs.settings import get_settings
 
 DAY = date(2026, 12, 12)
@@ -72,6 +73,8 @@ def zip_fixture(key, *, mode="valid"):
             row[7] += 1
         if index == 5 and mode == "taker_volume":
             row[10] = row[7] + 1
+        if index == 86_400_000 // interval - 1 and mode == "last_high":
+            row[2] = "105.00"
         writer.writerow(row)
 
     payload = io.BytesIO()
@@ -208,6 +211,108 @@ def test_open_utc_day_is_rejected_before_access():
         audit_archive_day(
             UntouchedReader(), DAY, datetime(2026, 12, 12, 12, tzinfo=UTC), "LOCAL_VISION_FILES"
         )
+
+
+def test_replay_releases_each_candle_once_at_its_first_eligible_tick(archive_dir):
+    reader = LocalArchiveReader(archive_dir)
+    preflight, verified = load_archive_day(reader, DAY, AS_OF, "LOCAL_VISION_FILES")
+    assert verified is not None
+    ticks = list(iter_replay_ticks(DAY, verified))
+    start = KEY.start_ms
+    step = INTERVAL_MS["5m"]
+    assert [tick.as_of_ms for tick in ticks] == list(range(start + step, start + 86_400_001, step))
+    assert [len(ticks[index].bars) for index in (0, 1, 2, 10, 11, 287)] == [12, 12, 14, 12, 16, 16]
+    released = [
+        (bar.candle.symbol, bar.candle.timeframe, bar.candle.open_ms)
+        for tick in ticks
+        for bar in tick.bars
+    ]
+    expected = {
+        (symbol, timeframe, bar.candle.open_ms)
+        for (symbol, timeframe), archive in verified.items()
+        for bar in archive.bars
+    }
+    assert len(released) == len(set(released)) == len(expected)
+    assert set(released) == expected
+    for tick in ticks:
+        closes = [bar.candle.close_ms for bar in tick.bars]
+        assert closes == sorted(closes)
+        assert tick.as_of_ms - step < min(closes) <= max(closes) == tick.as_of_ms
+    report = replay_archive_day(reader, DAY, AS_OF)
+    assert report.preflight == preflight
+    assert report.status == "REPLAYED"
+    assert report.replayed_ticks == report.expected_ticks == 288
+    assert report.first_tick_utc == "2026-12-12T00:05:00+00:00"
+    assert report.last_tick_utc == "2026-12-13T00:00:00+00:00"
+    assert report.released_bars_by_interval == {"1m": 2880, "5m": 576, "15m": 192, "1h": 48}
+    assert report.run_kind == "DELAYED_ARCHIVE_PAPER_REPLAY"
+    assert report.live_market_acceptance is report.execution_enabled is False
+
+
+def test_replay_is_deterministic_and_later_candles_cannot_change_earlier_ticks(archive_dir):
+    reader = LocalArchiveReader(archive_dir)
+    _, original = load_archive_day(reader, DAY, AS_OF, "LOCAL_VISION_FILES")
+    assert original is not None
+    original_digest = replay_archive_day(reader, DAY, AS_OF).replay_sha256
+    tomorrow = AS_OF + timedelta(days=1)
+    assert replay_archive_day(reader, DAY, tomorrow).replay_sha256 == original_digest
+
+    # Revise the final minute high and the three corresponding higher candles.
+    for timeframe in INTERVAL_MS:
+        write_pair(archive_dir, ArchiveKey("BTCUSDT", timeframe, DAY), mode="last_high")
+    _, revised = load_archive_day(reader, DAY, AS_OF, "LOCAL_VISION_FILES")
+    assert revised is not None
+    prior_ticks = list(iter_replay_ticks(DAY, original))
+    revised_ticks = list(iter_replay_ticks(DAY, revised))
+    assert revised_ticks[:-1] == prior_ticks[:-1]
+    assert revised_ticks[-1] != prior_ticks[-1]
+    assert replay_archive_day(reader, DAY, tomorrow).replay_sha256 != original_digest
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_status", "exit_code"),
+    [("missing", "INCOMPLETE", 3), ("bad_digest", "FAILED", 1), ("rollup_count", "FAILED", 1)],
+)
+def test_replay_cli_outputs_no_ticks_from_unverified_day(
+    archive_dir, capsys, monkeypatch, mode, expected_status, exit_code
+):
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return AS_OF
+
+    monkeypatch.setattr(archive_replay, "datetime", FixedClock)
+    monkeypatch.setattr(archive_replay, "get_settings", lambda: None)
+    if mode == "missing":
+        (archive_dir / KEY.filename).unlink()
+    else:
+        write_pair(archive_dir, ArchiveKey("ETHUSDT", "15m", DAY), mode=mode)
+    assert (
+        archive_replay.main(["--day", DAY.isoformat(), "--archive-dir", str(archive_dir)])
+        == exit_code
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == report["preflight"]["status"] == expected_status
+    assert report["replayed_ticks"] == 0
+    assert set(report["released_bars_by_interval"].values()) == {0}
+    assert report["first_tick_utc"] is report["last_tick_utc"] is report["replay_sha256"] is None
+
+
+def test_replay_cli_rejects_live_configuration_before_opening_archives(archive_dir, monkeypatch):
+    monkeypatch.setenv("BAQS_ENVIRONMENT", "PAPER")
+    monkeypatch.setenv("BAQS_LIVE_ENABLED", "true")
+
+    def fail_if_opened(*args, **kwargs):
+        pytest.fail("Opened replay inputs with live execution enabled")
+
+    monkeypatch.setattr(archive_replay, "LocalArchiveReader", fail_if_opened)
+    get_settings.cache_clear()
+    try:
+        with pytest.raises(SystemExit) as exc:
+            archive_replay.main(["--day", DAY.isoformat(), "--archive-dir", str(archive_dir)])
+        assert exc.value.code == 2
+    finally:
+        get_settings.cache_clear()
 
 
 def test_online_adapter_only_reads_documented_origin_and_does_not_follow_redirects(archive_dir):
