@@ -32,8 +32,13 @@ def zip_fixture(key, *, mode="valid"):
     start = key.start_ms
     body = io.StringIO()
     writer = csv.writer(body, lineterminator="\n")
-    writer.writerow(HEADER.split(","))
+    if mode == "wrong_header":
+        writer.writerow(HEADER.replace("quote_volume,count", "count,quote_volume").split(","))
+    elif mode not in {"headerless", "headerless_missing_first"}:
+        writer.writerow(HEADER.split(","))
     for index in range(86_400_000 // interval):
+        if index == 0 and mode == "headerless_missing_first":
+            continue
         opening = start + index * interval
         row = [
             opening,
@@ -109,6 +114,27 @@ def test_complete_day_includes_decimal_rollups_and_delayed_provenance(archive_di
     assert all(f.status == "VERIFIED" and len(f.sha256 or "") == 64 for f in report.feeds)
     assert len(report.rollups) == 6
     assert sum(r.expected for r in report.rollups) == sum(r.matched for r in report.rollups) == 816
+
+
+def test_complete_day_accepts_legacy_headerless_and_current_archives(archive_dir):
+    for interval in INTERVAL_MS:
+        write_pair(archive_dir, ArchiveKey("BTCUSDT", interval, DAY), mode="headerless")
+
+    report = run_locally(archive_dir)
+
+    assert report.status == "VERIFIED"
+    assert sum(feed.bars for feed in report.feeds) == 3696
+    assert sum(rollup.matched for rollup in report.rollups) == 816
+
+
+@pytest.mark.parametrize("mode", ["wrong_header", "headerless_missing_first"])
+def test_invalid_first_csv_row_fails_validation(archive_dir, mode):
+    write_pair(archive_dir, KEY, mode=mode)
+
+    report = run_locally(archive_dir)
+
+    assert report.status == "FAILED"
+    assert report.feeds[0].status == "INVALID"
 
 
 def test_incomplete_day_is_rerunnable_without_substituting_a_date(archive_dir):

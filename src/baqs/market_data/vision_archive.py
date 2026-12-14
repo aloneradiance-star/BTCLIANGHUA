@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal, localcontext
 from hashlib import sha256
+from itertools import chain
 from pathlib import Path
 from typing import Protocol
 from zipfile import BadZipFile, ZipFile
@@ -185,10 +186,14 @@ def _parse_csv(key: ArchiveKey, stream: io.StringIO) -> tuple[ArchivedKline, ...
     start = key.start_ms
     end = start + DAY_MS
     reader = csv.reader(stream, strict=True)
-    if next(reader, None) != _HEADER:
-        raise ArchiveError("Unexpected USD-M kline CSV header")
+    first = next(reader, None)
+    if first is None:
+        raise ArchiveError("Archive CSV is empty")
+    # Older official files start with the midnight kline. Validate that row
+    # with the same field and timestamp checks applied to all following rows.
+    rows = reader if first == _HEADER else chain((first,), reader)
     bars: list[ArchivedKline] = []
-    for row in reader:
+    for row in rows:
         expected_open = start + len(bars) * step
         if expected_open >= end:
             raise ArchiveError("Archive has excess rows")

@@ -10,7 +10,8 @@ research. Real-time acceptance is tracked separately in
 For an offline run, place the eight ZIPs and their eight official `.CHECKSUM` sidecars in a
 single directory. Each pair follows `<SYMBOL>-<INTERVAL>-<YYYY-MM-DD>.zip` and
 `<SYMBOL>-<INTERVAL>-<YYYY-MM-DD>.zip.CHECKSUM`. Use BTCUSDT and ETHUSDT and the
-`1m`, `5m`, `15m` and `1h` intervals.
+`1m`, `5m`, `15m` and `1h` intervals. The verifier accepts the exact current CSV
+header and older files whose first row is the midnight candle.
 
 ```bash
 python -m baqs.operations.archive_day --day 2026-12-12 --archive-dir ./vision-files
