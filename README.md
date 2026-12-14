@@ -105,6 +105,17 @@ python -m pytest -q tests/test_archive_day.py
 See [P3-07 delayed archive replay](docs/P3-07_ARCHIVE_PAPER_REPLAY.md) for the
 close-time rules and report.
 
+To replay the market-regime classifier with verified archives from prior UTC days:
+
+```bash
+python -m baqs.operations.archive_regime_replay --day 2026-12-12 \
+  --archive-dir ./vision-files --warmup-dir ./vision-warmup
+python -m pytest -q tests/test_archive_day.py tests/test_archive_regime_replay.py
+```
+
+See [P3-08 archive regime replay](docs/P3-08_ARCHIVE_REGIME_REPLAY.md) for
+the required files and output.
+
 Migration smoke test (SQLite) using a temporary file:
 ```bash
 BAQS_DATABASE_URL=sqlite:////tmp/baqs-migration-smoke.db alembic upgrade head

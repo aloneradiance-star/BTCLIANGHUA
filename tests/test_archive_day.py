@@ -15,6 +15,7 @@ from baqs.market_data.schema import INTERVAL_MS, SYMBOLS
 from baqs.market_data.vision_archive import ArchiveKey, LocalArchiveReader, VisionArchiveReader
 from baqs.operations import archive_day, archive_replay
 from baqs.operations.archive_day import audit_archive_day, load_archive_day, main
+from baqs.operations.archive_regime_replay import replay_archive_regimes
 from baqs.operations.archive_replay import iter_replay_ticks, replay_archive_day
 from baqs.settings import get_settings
 
@@ -128,6 +129,26 @@ def test_complete_day_accepts_legacy_headerless_and_current_archives(archive_dir
     assert report.status == "VERIFIED"
     assert sum(feed.bars for feed in report.feeds) == 3696
     assert sum(rollup.matched for rollup in report.rollups) == 816
+
+
+@pytest.mark.parametrize(("sidecar", "expected"), [(None, "INCOMPLETE"), ("invalid", "FAILED")])
+def test_archive_regime_replay_rejects_unverified_warmup(archive_dir, sidecar, expected):
+    warmup = archive_dir / "warmup"
+    warmup.mkdir()
+    required = ArchiveKey("BTCUSDT", "5m", date(2026, 12, 11))
+    if sidecar is not None:
+        (warmup / (required.filename + ".CHECKSUM")).write_text(sidecar, encoding="ascii")
+
+    report = replay_archive_regimes(
+        LocalArchiveReader(archive_dir), LocalArchiveReader(warmup), DAY, AS_OF
+    )
+
+    assert report.preflight.status == "VERIFIED"
+    assert report.status == expected
+    assert required.filename in (report.reason or "")
+    assert report.observations == 0
+    assert report.observations_sha256 is None
+    assert report.live_market_acceptance is report.execution_enabled is False
 
 
 @pytest.mark.parametrize("mode", ["wrong_header", "headerless_missing_first"])
